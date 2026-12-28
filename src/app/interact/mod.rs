@@ -5,7 +5,7 @@ mod drag;
 use super::History;
 use crate::layer::LayerStack;
 use crate::layout::Layout;
-use crate::render::{Ghost, RoomLegend};
+use crate::render::Ghost;
 use crate::text::icons as ids;
 use crate::view::View;
 use crate::world::{Choice, RoomKind};
@@ -20,18 +20,11 @@ pub(super) struct Pointer {
     pub(super) left: bool,
     pub(super) left_down: bool,
     pub(super) right: bool,
-    pub(super) over_seed: bool,
-    pub(super) over_legend: bool,
-    pub(super) on_map_rect: bool,
+    /// True when the cursor is over the map itself, not over a panel, the palette or
+    /// a message.
+    pub(super) on_map: bool,
     /// Set when a gesture used the click, so it must not reach the map.
     pub(super) consumed: bool,
-}
-
-impl Pointer {
-    /// True when the cursor is over the map itself, not over the seed or a legend.
-    pub(super) fn on_map(&self) -> bool {
-        self.on_map_rect && !(self.over_seed || self.over_legend)
-    }
 }
 
 /// Rooms being dragged with the left button. They all share one cell offset.
@@ -64,9 +57,9 @@ pub(super) struct Interaction {
     selected: Vec<usize>,
     /// Screen position where the selection rectangle started.
     selecting: Option<Pos2>,
-    /// Icon id of the room type legend being dragged onto a room, if any.
+    /// Icon id of the room type being dragged onto a room, if any.
     pub(super) icon_drag: Option<String>,
-    /// Biome paint brush: click a legend biome, then paint rooms.
+    /// Biome paint brush: click a biome of the palette, then paint rooms.
     pub(super) paint_biome: Option<usize>,
     /// Undo snapshot already taken for the current paint stroke.
     paint_stroke_saved: bool,
@@ -131,6 +124,24 @@ impl Interaction {
         self.selecting.map(|start| Rect::from_two_pos(start, pos))
     }
 
+    /// Starts dragging a size out of the Rooms tab.
+    pub(super) fn start_placing(&mut self, choice: Choice, size: Vec2) {
+        self.placing = Some(choice);
+        self.placing_size = size;
+    }
+
+    /// Number of rooms being moved.
+    pub(super) fn moving_count(&self) -> usize {
+        let layer = self.moving_layer.as_ref().map(|m| m.origins.len());
+        let rooms = self.moving.as_ref().map(|m| m.rooms.len());
+        layer.or(rooms).unwrap_or(0)
+    }
+
+    pub(super) fn stop_painting(&mut self) {
+        self.paint_biome = None;
+        self.paint_stroke_saved = false;
+    }
+
     /// Activates biome paint mode. Clicking the same biome again turns it off.
     pub(super) fn set_paint_biome(&mut self, biome: usize) {
         self.paint_biome = match self.paint_biome {
@@ -140,6 +151,7 @@ impl Interaction {
         self.paint_stroke_saved = false;
         self.moving = None;
         self.selecting = None;
+        self.selected.clear();
         self.icon_drag = None;
     }
 
@@ -156,15 +168,14 @@ impl Interaction {
             return;
         };
         if p.right {
-            self.paint_biome = None;
-            self.paint_stroke_saved = false;
+            self.stop_painting();
             return;
         }
         if !p.left_down {
             self.paint_stroke_saved = false;
             return;
         }
-        if !p.on_map() || p.consumed {
+        if !p.on_map || p.consumed {
             return;
         }
         let Some((layer, room)) = hovered else {
@@ -201,7 +212,7 @@ impl Interaction {
             p.consumed = true;
             return None;
         }
-        let on_map = p.on_map() && !p.consumed;
+        let on_map = p.on_map && !p.consumed;
         if !on_map {
             if !p.left_down {
                 self.placing = None;
@@ -236,8 +247,8 @@ impl Interaction {
         None
     }
 
-    /// Drags the selection rectangle on an empty cell. Releasing selects every room
-    /// the rectangle cuts on the active layer. A click without travel clears the selection.
+    /// Drags the selection rectangle on an empty cell. It selects every room it cuts on
+    /// the active layer. A click without travel, or a right click, clears the selection.
     pub(super) fn update_selection(
         &mut self,
         p: &Pointer,
@@ -248,12 +259,15 @@ impl Interaction {
     ) {
         if p.right {
             self.selecting = None;
+            if p.on_map {
+                self.selected.clear();
+            }
             return;
         }
         let world = layers.active_world();
         let Some(start) = self.selecting else {
             if p.left
-                && p.on_map()
+                && p.on_map
                 && !p.consumed
                 && !self.panning
                 && self.placing.is_none()
@@ -269,9 +283,6 @@ impl Interaction {
             }
             return;
         };
-        if p.left_down {
-            return;
-        }
         if start.distance(p.pos) < SELECT_CLICK {
             self.selected.clear();
         } else {
@@ -290,27 +301,26 @@ impl Interaction {
                 })
                 .collect();
         }
-        self.selecting = None;
+        if !p.left_down {
+            self.selecting = None;
+        }
     }
 
-    /// Drags an icon of the room type legend onto a room.
+    /// Starts dragging a room type out of the palette.
+    pub(super) fn start_icon_drag(&mut self, icon: String) {
+        self.stop_painting();
+        self.icon_drag = Some(icon);
+    }
+
+    /// Drops the dragged room type on the hovered room.
     pub(super) fn update_icon_drag(
         &mut self,
         p: &Pointer,
-        legend: &RoomLegend,
         layers: &mut LayerStack,
         hovered: Option<(usize, usize)>,
         history: &mut History,
     ) {
         let Some(icon) = self.icon_drag.clone() else {
-            if p.left
-                && !p.consumed
-                && self.placing.is_none()
-                && self.moving.is_none()
-                && self.paint_biome.is_none()
-            {
-                self.icon_drag = legend.icon_at(p.pos);
-            }
             return;
         };
         if p.right {
@@ -420,7 +430,7 @@ impl Interaction {
         if self.moving_layer.is_some() || self.moving.is_some() || self.placing.is_some() {
             return;
         }
-        if !(p.left && p.on_map() && !p.consumed) {
+        if !(p.left && p.on_map && !p.consumed) {
             return;
         }
         for &(idx, rect) in labels.iter().rev() {

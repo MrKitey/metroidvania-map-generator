@@ -1,14 +1,16 @@
 //! Drawing of rooms, doors and icons, in world units converted to the map camera.
 
-use super::theme::{door_color, room_style};
+use super::theme::{LABEL, door_color, pixel_font, room_style};
+use super::ui_icons::{self, ICON};
 use crate::biome::Biome;
 use crate::icon_lib::{self, IconDef};
 use crate::icons::{self, Icons};
+use crate::layer::{Layer, LayerStack};
 use crate::layout::Layout;
 use crate::settings;
 use crate::view::View;
 use crate::world::{Door, Room, World};
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
+use egui::{Align2, Color32, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 /// Smallest icon, in points.
 const MIN_ICON_PX: f32 = 12.0;
@@ -27,6 +29,7 @@ pub struct MapView<'a> {
     pub hovered: Option<usize>,
     /// Rooms kept highlighted after a selection rectangle, sorted.
     pub selected: &'a [usize],
+    pub selected_border: Color32,
     /// Layer opacity multiplier, 0..=1.
     pub opacity: f32,
 }
@@ -108,7 +111,7 @@ fn grid_color(dark: bool) -> Color32 {
 /// Smallest cell on screen, in points. Below it the grid is too dense and is skipped.
 const MIN_GRID_CELL_PX: f32 = 6.0;
 
-fn to_screen(view: &View, map: Rect, world: Rect) -> Rect {
+pub(super) fn to_screen(view: &View, map: Rect, world: Rect) -> Rect {
     Rect::from_min_max(
         view.world_to_screen(world.min.to_vec2(), map),
         view.world_to_screen(world.max.to_vec2(), map),
@@ -190,6 +193,12 @@ pub fn draw_map_opacity(
                 0.0,
                 with_opacity(Color32::from_rgba_unmultiplied(255, 255, 255, 70), opacity),
             );
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(1.0, map_view.selected_border),
+                StrokeKind::Inside,
+            );
         }
         if map_view.hovered == Some(i) {
             painter.rect_filled(
@@ -230,15 +239,31 @@ pub fn draw_map_opacity(
     }
 }
 
-const LABEL_SIZE: f32 = 13.0;
-const LABEL_PAD: f32 = 4.0;
+const LABEL_PAD: f32 = 8.0;
+const LABEL_H: f32 = 20.0;
 /// Padding around layer group bounds, in cells.
 const GROUP_PAD: f32 = 0.35;
+
+/// Screen rect of the frame around the rooms of a layer. None for an empty layer.
+fn group_rect(layer: &Layer, layout: &Layout, view: &View, map: Rect) -> Option<Rect> {
+    let (x0, y0, x1, y1) = layer.world.bounds_opt()?;
+    let world = Rect::from_min_max(
+        pos2(
+            (x0 as f32 - GROUP_PAD) * layout.cw,
+            (y0 as f32 - GROUP_PAD) * layout.ch,
+        ),
+        pos2(
+            (x1 as f32 + GROUP_PAD) * layout.cw,
+            (y1 as f32 + GROUP_PAD) * layout.ch,
+        ),
+    );
+    Some(to_screen(view, map, world))
+}
 
 /// Screen rect of the layer name label for each visible non-empty layer.
 pub fn layer_label_rects(
     ctx: &egui::Context,
-    layers: &crate::layer::LayerStack,
+    layers: &LayerStack,
     layout: &Layout,
     view: &View,
     map: Rect,
@@ -248,66 +273,68 @@ pub fn layer_label_rects(
         if !layer.visible {
             continue;
         }
-        let Some(bounds) = layer.world.bounds_opt() else {
+        let Some(group) = group_rect(layer, layout, view, map) else {
             continue;
         };
-        let group = group_world_rect(bounds, layout);
-        let screen = to_screen(view, map, group);
-        let w = super::text_width(ctx, &layer.name, LABEL_SIZE) + LABEL_PAD * 2.0;
-        let h = LABEL_SIZE + LABEL_PAD;
-        let label =
-            Rect::from_min_size(pos2(screen.min.x + 2.0, screen.min.y - h + 2.0), vec2(w, h));
-        out.push((i, label));
+        let lock = if layer.locked { ICON + LABEL_PAD } else { 0.0 };
+        let w = super::text_width(ctx, &layer.name, pixel_font(LABEL)) + LABEL_PAD * 2.0 + lock;
+        let min = pos2(group.min.x - FRAME_ACTIVE, group.min.y - LABEL_H / 2.0);
+        out.push((
+            i,
+            Rect::from_min_size(min.round(), vec2(w.round(), LABEL_H)),
+        ));
     }
     out
 }
 
-fn group_world_rect(bounds: (i32, i32, i32, i32), layout: &Layout) -> Rect {
-    let (x0, y0, x1, y1) = bounds;
-    Rect::from_min_max(
-        pos2(
-            x0 as f32 * layout.cw - GROUP_PAD * layout.cw,
-            y0 as f32 * layout.ch - GROUP_PAD * layout.ch,
-        ),
-        pos2(
-            x1 as f32 * layout.cw + GROUP_PAD * layout.cw,
-            y1 as f32 * layout.ch + GROUP_PAD * layout.ch,
-        ),
-    )
-}
+const FRAME: f32 = 1.5;
+const FRAME_ACTIVE: f32 = 2.5;
 
-/// Draws the group frame and name label for one layer.
+/// Draws the frame around the rooms of one layer.
 pub fn draw_layer_group(
     painter: &Painter,
-    ctx: &egui::Context,
-    layer: &crate::layer::Layer,
+    layer: &Layer,
     active: bool,
     layout: &Layout,
     view: &View,
     map: Rect,
 ) {
-    let Some(bounds) = layer.world.bounds_opt() else {
+    let Some(group) = group_rect(layer, layout, view, map) else {
         return;
     };
-    let group = group_world_rect(bounds, layout);
-    let screen = to_screen(view, map, group);
-    painter.rect_filled(screen, 0.0, layer.group_fill());
-    let stroke_w = if active { 2.5 } else { 1.5 };
+    painter.rect_filled(group, 0.0, layer.group_fill());
+    let width = if active { FRAME_ACTIVE } else { FRAME };
     painter.rect_stroke(
-        screen,
+        group,
         0.0,
-        Stroke::new(stroke_w, layer.group_stroke()),
+        Stroke::new(width, layer.group_stroke()),
         StrokeKind::Outside,
     );
-    let w = super::text_width(ctx, &layer.name, LABEL_SIZE) + LABEL_PAD * 2.0;
-    let h = LABEL_SIZE + LABEL_PAD;
-    let label = Rect::from_min_size(pos2(screen.min.x + 2.0, screen.min.y - h + 2.0), vec2(w, h));
-    painter.rect_filled(label, 3.0, layer.group_stroke());
-    painter.text(
-        label.min + vec2(LABEL_PAD, LABEL_PAD * 0.5),
-        Align2::LEFT_TOP,
-        &layer.name,
-        FontId::proportional(LABEL_SIZE),
-        Color32::WHITE,
-    );
+}
+
+/// Draws the layer names over the frames. `labels` come from `layer_label_rects`.
+pub fn draw_layer_labels(painter: &Painter, layers: &LayerStack, labels: &[(usize, Rect)]) {
+    for &(i, rect) in labels {
+        let layer = &layers.layers()[i];
+        let fill = layer.color32();
+        painter.rect_filled(rect, 0.0, fill);
+        // Black or white, whichever reads best over the layer color.
+        let ink = if fill.intensity() > 0.4 {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
+        let mut left = rect.left_center() + vec2(LABEL_PAD, 0.0);
+        if layer.locked {
+            ui_icons::LOCK.paint(painter, left + vec2(ICON / 2.0, 0.0), ICON, ink);
+            left.x += ICON + LABEL_PAD;
+        }
+        painter.text(
+            left,
+            Align2::LEFT_CENTER,
+            &layer.name,
+            pixel_font(LABEL),
+            ink,
+        );
+    }
 }

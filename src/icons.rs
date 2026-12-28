@@ -12,7 +12,10 @@ use std::path::Path;
 const MIN_PX: u32 = 8;
 const MAX_PX: u32 = 512;
 
-/// Pixel size of the theme switch icons in the header.
+/// Textures kept per icon: two map sizes, the palette and the preview.
+const KEPT_SIZES: usize = 4;
+
+/// Pixel size of the interface icons.
 pub const UI_ICON_PX: u32 = 48;
 
 /// Effective icon id(s) of a room for display, at most two. A custom icon hides the
@@ -43,8 +46,8 @@ enum Source {
 
 struct Icon {
     source: Source,
-    /// Last rasterized size and its texture.
-    texture: Option<(u32, TextureHandle)>,
+    /// Last rasterized sizes and their textures, oldest first.
+    textures: Vec<(u32, TextureHandle)>,
 }
 
 impl Icon {
@@ -62,7 +65,7 @@ impl Icon {
         };
         Some(Icon {
             source,
-            texture: None,
+            textures: Vec::new(),
         })
     }
 
@@ -74,15 +77,19 @@ impl Icon {
 
     fn texture(&mut self, ctx: &Context, name: &str, px: u32) -> &TextureHandle {
         let px = px.clamp(MIN_PX, MAX_PX);
-        if self.texture.as_ref().is_none_or(|(size, _)| *size != px) {
-            let image = match &self.source {
-                Source::Svg(tree) => rasterize_svg(tree, px),
-                Source::Raster(img) => scale_raster(img, px),
-            };
-            let handle = ctx.load_texture(format!("{name}-{px}"), image, TextureOptions::LINEAR);
-            self.texture = Some((px, handle));
+        if let Some(i) = self.textures.iter().position(|(size, _)| *size == px) {
+            return &self.textures[i].1;
         }
-        &self.texture.as_ref().unwrap().1
+        let image = match &self.source {
+            Source::Svg(tree) => rasterize_svg(tree, px),
+            Source::Raster(img) => scale_raster(img, px),
+        };
+        let handle = ctx.load_texture(format!("{name}-{px}"), image, TextureOptions::LINEAR);
+        if self.textures.len() == KEPT_SIZES {
+            drop(self.textures.remove(0));
+        }
+        self.textures.push((px, handle));
+        &self.textures[self.textures.len() - 1].1
     }
 }
 

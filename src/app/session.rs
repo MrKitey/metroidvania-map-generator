@@ -1,16 +1,19 @@
-//! Project name, path, dirty flag and the notices shown in the corner.
+//! Project name, path, dirty flag and the messages shown over the map.
 
+use super::dialogs::After;
 use super::{MAX_CELLS, MIN_CELLS, START_CELLS, build_world};
+use crate::common::Notice;
 use crate::export::{self, MapData};
 use crate::layer::LayerStack;
 use crate::layout::Layout;
 use crate::project::{self, Loaded, ProjectFile, Snapshot};
+use crate::settings_panel::Generated;
 use crate::storage;
 use crate::text::status;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Seconds the export result stays in the header.
+/// Seconds a success message stays. An error stays until it is closed.
 const NOTICE_TIME: f64 = 4.0;
 
 pub(super) struct Session {
@@ -24,8 +27,9 @@ pub(super) struct Session {
     name_before: String,
     saved: Option<ProjectFile>,
     last: Option<ProjectFile>,
-    notice: Option<(String, f64)>,
-    pending_notice: Option<String>,
+    notices: Vec<Notice>,
+    /// Time each notice was first drawn, in the same order.
+    shown_at: Vec<f64>,
 }
 
 impl Session {
@@ -41,28 +45,57 @@ impl Session {
             name_before: String::new(),
             saved: None,
             last: None,
-            notice: None,
-            pending_notice: None,
+            notices: Vec::new(),
+            shown_at: Vec::new(),
         }
     }
 
-    pub(super) fn take_pending(&mut self, now: f64) {
-        if let Some(text) = self.pending_notice.take() {
-            self.notice = Some((text, now));
+    /// Shows a message. A new one replaces the previous one with the same title.
+    pub(super) fn notify(&mut self, notice: Notice) {
+        if let Some(i) = self.notices.iter().position(|n| n.title == notice.title) {
+            self.close_notice(i);
+        }
+        self.notices.push(notice);
+    }
+
+    pub(super) fn notices(&self) -> &[Notice] {
+        &self.notices
+    }
+
+    pub(super) fn close_notice(&mut self, i: usize) {
+        self.notices.remove(i);
+        if i < self.shown_at.len() {
+            self.shown_at.remove(i);
         }
     }
 
-    pub(super) fn notice_visible(&self, now: f64) -> bool {
-        self.notice
-            .as_ref()
-            .is_some_and(|(_, at)| now - at < NOTICE_TIME)
+    /// Drops the success messages shown long enough.
+    pub(super) fn expire_notices(&mut self, now: f64) {
+        self.shown_at.resize(self.notices.len(), now);
+        for i in (0..self.notices.len()).rev() {
+            if !self.notices[i].error && now - self.shown_at[i] >= NOTICE_TIME {
+                self.close_notice(i);
+            }
+        }
     }
 
-    pub(super) fn notice_text(&self, now: f64) -> Option<String> {
-        self.notice
-            .as_ref()
-            .filter(|(_, at)| now - at < NOTICE_TIME)
-            .map(|(text, _)| text.clone())
+    /// True while a message is about to disappear by itself.
+    pub(super) fn notice_expires(&self) -> bool {
+        self.notices.iter().any(|n| !n.error)
+    }
+
+    pub(super) fn last_error(&self) -> Option<&str> {
+        let error = self.notices.iter().rev().find(|n| n.error)?;
+        Some(&error.title)
+    }
+
+    pub(super) fn has_path(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// True when the open project was read from, or saved to, this file.
+    pub(super) fn is_open(&self, path: &Path) -> bool {
+        self.path.as_deref() == Some(path)
     }
 
     pub(super) fn start_rename(&mut self) {
@@ -84,14 +117,6 @@ impl Session {
         } else {
             trimmed
         };
-    }
-
-    pub(super) fn set_notice(&mut self, text: String, now: f64) {
-        self.notice = Some((text, now));
-    }
-
-    fn set_pending(&mut self, text: String) {
-        self.pending_notice = Some(text);
     }
 
     fn reset_new(&mut self, name: String, now: f64) {
@@ -122,6 +147,17 @@ impl Session {
         self.dirty = false;
     }
 
+    /// Drops the message of a failed save once a later one worked.
+    fn clear_save_error(&mut self) {
+        if let Some(i) = self
+            .notices
+            .iter()
+            .position(|n| n.title == status::SAVE_FAILED)
+        {
+            self.close_notice(i);
+        }
+    }
+
     fn sync(&mut self, current: ProjectFile, now: f64) {
         if self.saved.as_ref() != Some(&current) {
             if self.last.as_ref() != Some(&current) {
@@ -132,18 +168,6 @@ impl Session {
             self.dirty = false;
         }
         self.last = Some(current);
-    }
-
-    fn confirm_discard(&self) -> bool {
-        if !self.dirty {
-            return true;
-        }
-        rfd::MessageDialog::new()
-            .set_title(status::DISCARD_TITLE)
-            .set_description(status::DISCARD)
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            == rfd::MessageDialogResult::Yes
     }
 
     /// What the autosave timer wants this frame.
@@ -189,19 +213,10 @@ impl super::App {
         let Some(path) = path else {
             return;
         };
-        match project::read(&path) {
-            Ok(loaded) => {
-                self.session.set_pending(status::loaded_from(&path));
-                self.apply_loaded(loaded, Some(path));
-            }
-            Err(err) => self.session.set_pending(status::error(err)),
-        }
+        self.load_path(path);
     }
 
     pub(super) fn new_project(&mut self, now: f64) {
-        if !self.session.confirm_discard() {
-            return;
-        }
         self.seed = crate::world::time_seed();
         let name = self.seed.to_string();
         self.cells = START_CELLS;
@@ -212,49 +227,47 @@ impl super::App {
             &self.biomes,
             &self.settings,
         ));
+        self.generated = Generated::new(&self.settings, &self.biomes);
         self.interact.clear();
         self.undo.clear();
         self.fit = true;
         self.session.reset_new(name, now);
     }
 
-    pub(super) fn load_project(&mut self, now: f64) {
-        if !self.session.confirm_discard() {
-            return;
+    pub(super) fn load_project(&mut self) {
+        if let Some(path) = project::load_dialog() {
+            self.load_path(path);
         }
-        let Some(path) = project::load_dialog() else {
-            return;
-        };
-        self.load_path(path, now, false);
     }
 
-    pub(super) fn save_project(&mut self, now: f64) {
-        if let Some(path) = self.session.path.clone() {
-            self.write_path(&path, now, true);
-            return;
-        }
-        let Some(path) = project::save_dialog(&self.session.name, self.seed) else {
-            return;
-        };
-        self.write_path(&path, now, true);
+    /// Returns false when nothing was written.
+    pub(super) fn save_project(&mut self) -> bool {
+        let path = self
+            .session
+            .path
+            .clone()
+            .or_else(|| project::save_dialog(&self.session.name, self.seed));
+        path.is_some_and(|path| self.write_path(&path, true))
     }
 
-    /// `confirm` asks before replacing a dirty project. The load dialog confirms first.
-    pub(super) fn load_path(&mut self, path: PathBuf, now: f64, confirm: bool) {
-        if confirm && !self.session.confirm_discard() {
-            return;
-        }
+    pub(super) fn load_path(&mut self, path: PathBuf) {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
         if !path.is_file() {
             let _ = project::forget(&storage::app_dir(), &path);
-            self.session.set_notice(status::MISSING.to_owned(), now);
+            let title = status::load_failed(name);
+            self.session.notify(Notice::error(title, status::MISSING));
             return;
         }
         match project::read(&path) {
             Ok(loaded) => {
-                self.session.set_notice(status::loaded_from(&path), now);
+                let notice = Notice::done(status::PROJECT_LOADED, path.display());
+                self.session.notify(notice);
                 self.apply_loaded(loaded, Some(path));
             }
-            Err(err) => self.session.set_notice(status::error(err), now),
+            Err(err) => {
+                let title = status::load_failed(name);
+                self.session.notify(Notice::error(title, err));
+            }
         }
     }
 
@@ -269,6 +282,7 @@ impl super::App {
         self.grid = loaded.grid;
         self.biomes = loaded.biomes;
         self.layers = loaded.layers;
+        self.generated = Generated::new(&self.settings, &self.biomes);
         self.interact.clear();
         self.undo.clear();
         self.fit = true;
@@ -281,8 +295,8 @@ impl super::App {
         }
     }
 
-    /// `announce` shows the path in the header. Autosave stays quiet unless it fails.
-    fn write_path(&mut self, path: &Path, now: f64, announce: bool) -> bool {
+    /// `announce` shows a message. Autosave stays quiet unless it fails.
+    fn write_path(&mut self, path: &Path, announce: bool) -> bool {
         let file = self.project_file();
         let settings = self.settings.settings();
         let layout = Layout::new(self.settings.viewport());
@@ -299,22 +313,24 @@ impl super::App {
         let thumbnail = match export::thumbnail(&map) {
             Ok(png) => png,
             Err(err) => {
-                self.session.set_notice(status::error(err), now);
+                self.session.notify(Notice::error(status::SAVE_FAILED, err));
                 return false;
             }
         };
         match project::write(path, &file, &thumbnail) {
             Ok(modified_at) => {
                 self.session.mark_saved(path, file);
+                self.session.clear_save_error();
                 let _ =
                     project::remember(&storage::app_dir(), path, &self.session.name, &modified_at);
                 if announce {
-                    self.session.set_notice(status::saved_to(path), now);
+                    self.session
+                        .notify(Notice::done(status::PROJECT_SAVED, path.display()));
                 }
                 true
             }
             Err(err) => {
-                self.session.set_notice(status::error(err), now);
+                self.session.notify(Notice::error(status::SAVE_FAILED, err));
                 false
             }
         }
@@ -350,32 +366,27 @@ impl super::App {
                 .map(|file| file.path().to_path_buf())
                 .collect()
         });
-        self.open_dropped(dropped, now);
+        self.open_dropped(ctx, dropped, now);
     }
 
     /// Opens the first `.mmg`, or feeds an image to Special rooms when that tab is open.
-    pub(super) fn open_dropped(&mut self, dropped: Vec<PathBuf>, now: f64) {
+    pub(super) fn open_dropped(&mut self, ctx: &egui::Context, dropped: Vec<PathBuf>, now: f64) {
         if dropped.is_empty() {
             return;
         }
         if self.tools.special_open()
-            && self.settings.icons_tab.handle_drops(
-                &dropped,
-                &mut self.special,
-                &mut self.icons,
-                &mut self.legend_icons,
-            )
+            && self
+                .icons_tab
+                .handle_drops(&dropped, &mut self.special, &mut self.icons)
         {
-            if let Some(msg) = self.settings.icons_tab.take_status() {
-                self.session.set_notice(msg, now);
-            }
             return;
         }
         let Some(path) = dropped.into_iter().find(|path| project::is_mmg(path)) else {
-            self.session.set_notice(status::NOT_MMG.to_owned(), now);
+            self.session
+                .notify(Notice::error(status::DROP_FAILED, status::NOT_MMG));
             return;
         };
-        self.load_path(path, now, true);
+        self.leave_project(ctx, After::Open(path), now);
     }
 
     pub(super) fn sync_dirty(&mut self, now: f64) {
@@ -392,6 +403,10 @@ impl super::App {
     }
 
     pub(super) fn autosave(&mut self, ctx: &egui::Context, now: f64) {
+        // An open question about unsaved changes must not be answered by the timer.
+        if self.dialog.is_some() {
+            return;
+        }
         let settings = self.settings.settings();
         match self
             .session
@@ -399,7 +414,7 @@ impl super::App {
         {
             Autosave::Skip => {}
             Autosave::Write(path) => {
-                if !self.write_path(&path, now, false) {
+                if !self.write_path(&path, false) {
                     self.session.postpone(now);
                     ctx.request_repaint_after(Duration::from_secs_f64(
                         settings.autosave_secs as f64,

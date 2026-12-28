@@ -12,5 +12,7 @@ mod mime;
 mod tests;
 
 pub use file::{Loaded, ProjectFile, Snapshot, read, utc_now, write};
-pub use io::{forget, is_mmg, load_dialog, read_recent, remember, save_dialog, startup_path};
+pub use io::{
+    RecentEntry, forget, is_mmg, load_dialog, read_recent, remember, save_dialog, startup_path,
+};
 pub use mime::register_mime;

@@ -1,43 +1,20 @@
-//! Room list of the side panel, and the preview of the room being dragged.
+//! Rooms tab of the Tools panel, and the preview of the room being dragged.
 
-use super::map::line_thickness;
+use super::map::to_screen;
 use super::pack::pack_rooms;
+use super::theme::{PLACE_BLOCKED, PLACE_FREE, PLACE_SIGN, SMALL, tokens};
+use super::ui_icons::{self, ICON};
+use super::widgets::{self as w, BORDER, Fold};
 use crate::layout::Layout;
 use crate::settings::{DEFAULT_BOSS_SIZES, DEFAULT_CORRIDOR_SIZES, DEFAULT_ROOM_SIZES};
 use crate::settings_panel::{self, SizeFields};
-use crate::text::{rooms, settings as settings_text};
+use crate::text::{hud, rooms, settings as text};
 use crate::view::View;
 use crate::world::{Choice, Pick, Sizes};
 use egui::{
-    Align2, Color32, Context, FontId, Id, LayerId, Order, Painter, PointerButton, Pos2, Rect,
-    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, Context, CursorIcon, FontId, Frame, Id, LayerId, Margin, Order, Painter, Rect,
+    Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
-
-const PICKER_TEXT: f32 = 14.0;
-/// Extra space between the foldable sections.
-const SECTION_GAP: f32 = 16.0;
-
-/// Outline, label and hover fill for the room size previews.
-fn picker_colors(dark: bool) -> (Color32, Color32, Color32) {
-    if dark {
-        (
-            Color32::WHITE,
-            Color32::WHITE,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-        )
-    } else {
-        (
-            Color32::from_rgb(40, 40, 55),
-            Color32::from_rgb(40, 40, 55),
-            Color32::from_rgba_unmultiplied(0, 0, 0, 30),
-        )
-    }
-}
-
-/// Room sizes currently shown, with screen positions already computed.
-pub struct Picker {
-    pub items: Vec<(Choice, Rect)>,
-}
 
 /// Room being placed, snapped to the cell grid. `free` is false if it overlaps a room.
 pub struct Ghost {
@@ -47,164 +24,183 @@ pub struct Ghost {
     pub free: bool,
 }
 
-/// One open section: white outlines, each with its size in the middle.
-fn draw_section(
+/// One room size, as a small room with its size in the middle.
+fn draw_tile(painter: &Painter, rect: Rect, choice: Choice, colors: (Color32, Color32, Color32)) {
+    let (fill, border, text) = colors;
+    painter.rect(
+        rect,
+        0.0,
+        fill,
+        Stroke::new(BORDER, border),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{}x{}", choice.w, choice.h),
+        FontId::proportional(SMALL),
+        text,
+    );
+}
+
+/// Tiles of one open section. Returns the one whose drag started, with its size.
+fn draw_tiles(
     ui: &mut Ui,
     pick: Pick,
     list: &[(u32, u32)],
     layout: &Layout,
-) -> Vec<(Choice, Rect)> {
+) -> Option<(Choice, Vec2)> {
+    let t = w::colors(ui);
     let width = ui.available_width().max(1.0);
-    let origin = ui.cursor().min;
-    let (placed, bottom) = pack_rooms(list, pick, layout, width);
-    let items: Vec<_> = placed
-        .into_iter()
-        .map(|(choice, rect)| (choice, rect.translate(origin.to_vec2())))
-        .collect();
-    if bottom > 0.0 {
-        let right = items
-            .iter()
-            .fold(origin.x, |max, (_, rect)| max.max(rect.max.x));
-        ui.allocate_rect(
-            Rect::from_min_size(origin, vec2((right - origin.x).max(1.0), bottom)),
-            egui::Sense::hover(),
-        );
-    }
-    let mouse = ui.input(|i| i.pointer.hover_pos()).unwrap_or(Pos2::ZERO);
-    let (stroke, text, hover) = picker_colors(ui.visuals().dark_mode);
-    let painter = ui.painter();
-    for (choice, rect) in &items {
-        if rect.contains(mouse) {
-            painter.rect_filled(*rect, 0.0, hover);
+    let (tiles, bottom) = pack_rooms(list, pick, layout, width);
+    let (area, _) = ui.allocate_exact_size(vec2(width, bottom), Sense::hover());
+    let mut started = None;
+    for (i, (choice, rect)) in tiles.into_iter().enumerate() {
+        let rect = rect.translate(area.min.to_vec2());
+        let response = ui
+            .interact(rect, ui.scope_id().with(("tile", i)), Sense::drag())
+            .on_hover_cursor(CursorIcon::Grab);
+        response.widget_info(|| {
+            let name = format!("{}x{}", choice.w, choice.h);
+            WidgetInfo::labeled(Role::Button, true, name)
+        });
+        let colors = if response.dragged() {
+            (t.accent, t.accent, t.map)
+        } else if response.hovered() || response.has_focus() {
+            (t.raised, t.accent, t.text)
+        } else {
+            (t.raised, t.muted, t.text)
+        };
+        draw_tile(ui.painter(), rect, choice, colors);
+        if response.drag_started() {
+            started = Some((choice, rect.size()));
         }
-        painter.rect_stroke(*rect, 0.0, Stroke::new(2.0, stroke), StrokeKind::Inside);
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            format!("{}x{}", choice.w, choice.h),
-            FontId::proportional(PICKER_TEXT),
-            text,
-        );
     }
-    items
+    started
 }
 
-/// Draws the room list in the side panel.
-/// Returns the sizes on screen, the entry under the pointer when the drag starts,
-/// and whether any size list was edited.
+/// Draws the room sizes and their fields. Returns the size whose drag started, with its
+/// size in the list, and whether any size list was edited.
 pub fn draw_room_list(
     ui: &mut Ui,
     sizes: &Sizes,
     layout: &Layout,
-    room_fields: &mut SizeFields,
-    boss_fields: &mut SizeFields,
-    corridor_fields: &mut SizeFields,
-) -> (Picker, Option<(Choice, Vec2)>, bool) {
-    egui::ScrollArea::both()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let sections = [
-                (
-                    rooms::ROOMS,
-                    Pick::Room,
-                    sizes.rooms.as_slice(),
-                    settings_text::room_sizes_label(settings_panel::MAX_ROOM_SIDE),
-                    room_fields,
-                    DEFAULT_ROOM_SIZES,
-                ),
-                (
-                    rooms::BOSS_ROOMS,
-                    Pick::Boss,
-                    sizes.boss.as_slice(),
-                    settings_text::boss_sizes_label(settings_panel::MAX_ROOM_SIDE),
-                    boss_fields,
-                    DEFAULT_BOSS_SIZES,
-                ),
-                (
-                    rooms::CORRIDORS,
-                    Pick::Corridor,
-                    sizes.corridor.as_slice(),
-                    settings_text::corridor_sizes_label(settings_panel::MAX_ROOM_SIDE),
-                    corridor_fields,
-                    DEFAULT_CORRIDOR_SIZES,
-                ),
-            ];
-            let pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Primary));
-            let pos = ui.input(|i| i.pointer.hover_pos());
-            let mut items = Vec::new();
-            let mut drag = None;
-            let mut changed = false;
-            for (i, (title, pick, list, size_label, fields, defaults)) in
-                sections.into_iter().enumerate()
-            {
-                if i > 0 {
-                    ui.add_space(SECTION_GAP);
-                }
-                egui::CollapsingHeader::new(title)
-                    .id_salt(("room-section", i))
-                    .default_open(i == 0)
-                    .show(ui, |ui| {
-                        let section = draw_section(ui, pick, list, layout);
-                        if drag.is_none() && pressed {
-                            drag = pos.and_then(|pos| {
-                                section
-                                    .iter()
-                                    .find(|(_, rect)| rect.contains(pos))
-                                    .map(|(choice, rect)| (*choice, rect.size()))
-                            });
-                        }
-                        items.extend(section);
-                        ui.collapsing(size_label, |ui| {
-                            if settings_panel::size_list(ui, fields, defaults) {
-                                changed = true;
-                            }
-                        });
+    (room_fields, boss_fields, corridor_fields): (
+        &mut SizeFields,
+        &mut SizeFields,
+        &mut SizeFields,
+    ),
+) -> (Option<(Choice, Vec2)>, bool) {
+    let sections = [
+        (
+            rooms::ROOMS,
+            Pick::Room,
+            &sizes.rooms,
+            room_fields,
+            DEFAULT_ROOM_SIZES,
+        ),
+        (
+            rooms::BOSS_ROOMS,
+            Pick::Boss,
+            &sizes.boss,
+            boss_fields,
+            DEFAULT_BOSS_SIZES,
+        ),
+        (
+            rooms::CORRIDORS,
+            Pick::Corridor,
+            &sizes.corridor,
+            corridor_fields,
+            DEFAULT_CORRIDOR_SIZES,
+        ),
+    ];
+    let mut drag = None;
+    let mut changed = false;
+    for (i, (title, pick, list, fields, defaults)) in sections.into_iter().enumerate() {
+        if i > 0 {
+            w::rule(ui);
+        }
+        let id = Id::unique(("room-section", i));
+        let fold = Fold {
+            label: title,
+            pixel: true,
+            note: &hud::count(list.len(), "size"),
+            lead: 0.0,
+            default_open: i == 0,
+        }
+        .show(ui, id);
+        if !fold.open {
+            continue;
+        }
+        ui.push_id(i, |ui| {
+            Frame::NONE
+                .inner_margin(Margin {
+                    left: 8,
+                    right: 6,
+                    top: 0,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        let (icon, _) = ui.allocate_exact_size(Vec2::splat(ICON), Sense::hover());
+                        let muted = w::colors(ui).muted;
+                        ui_icons::DRAG.paint(ui.painter(), icon.center(), ICON, muted);
+                        w::hint(ui, text::DRAG_ROOM);
                     });
-            }
-            (Picker { items }, drag, changed)
-        })
-        .inner
+                    if let Some(started) = draw_tiles(ui, pick, list, layout) {
+                        drag = Some(started);
+                    }
+                    ui.add_space(4.0);
+                    changed |= settings_panel::size_list(ui, fields, defaults);
+                });
+        });
+    }
+    w::rule(ui);
+    (drag, changed)
 }
 
-/// Outline of the dragged room, centered on the cursor, above the panels.
+/// Dragged room while the cursor is off the map, above the panels.
 /// `size` is the size of that entry in the list.
 pub fn draw_drag_outline(ctx: &Context, choice: Choice, size: Vec2) {
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
         return;
     };
-    let (stroke, text, _) = picker_colors(ctx.global_style().visuals.dark_mode);
+    let t = tokens(ctx.global_style().visuals.dark_mode);
     let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("room-drag")));
     let rect = Rect::from_center_size(pos, size);
-    painter.rect_stroke(rect, 0.0, Stroke::new(2.0, stroke), StrokeKind::Inside);
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        format!("{}x{}", choice.w, choice.h),
-        FontId::proportional(PICKER_TEXT),
-        text,
-    );
+    draw_tile(&painter, rect, choice, (t.raised, t.accent, t.text));
 }
 
-/// Room being placed, in the map camera. Green if free, red if not.
-pub fn draw_ghost(painter: &Painter, g: &Ghost, layout: &Layout, view: &View, map: Rect) {
-    let world = Rect::from_min_size(
-        pos2(g.x as f32 * layout.cw, g.y as f32 * layout.ch),
-        vec2(g.choice.w as f32 * layout.cw, g.choice.h as f32 * layout.ch),
-    );
-    let rect = Rect::from_min_max(
-        view.world_to_screen(world.min.to_vec2(), map),
-        view.world_to_screen(world.max.to_vec2(), map),
-    );
-    let fill = if g.free {
-        Color32::from_rgba_unmultiplied(0, 255, 0, 89)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 0, 0, 89)
-    };
-    painter.rect_filled(rect, 0.0, fill);
-    painter.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(line_thickness(layout) * view.scale, Color32::WHITE),
-        StrokeKind::Middle,
-    );
+/// Rooms being placed or moved, in the map camera. A solid outline and a check mean they
+/// fit, dashes and a cross mean they do not, so color is not the only sign.
+pub fn draw_ghosts(painter: &Painter, ghosts: &[Ghost], layout: &Layout, view: &View, map: Rect) {
+    for g in ghosts {
+        let world = Rect::from_min_size(
+            pos2(g.x as f32 * layout.cw, g.y as f32 * layout.ch),
+            vec2(g.choice.w as f32 * layout.cw, g.choice.h as f32 * layout.ch),
+        );
+        let rect = to_screen(view, map, world);
+        if !rect.intersects(map) {
+            continue;
+        }
+        let icon = if g.free {
+            painter.rect(
+                rect,
+                0.0,
+                PLACE_FREE,
+                Stroke::new(BORDER, PLACE_SIGN),
+                StrokeKind::Inside,
+            );
+            &ui_icons::CHECK
+        } else {
+            painter.rect_filled(rect, 0.0, PLACE_BLOCKED);
+            w::dashed_rect(painter, rect, BORDER, PLACE_SIGN);
+            &ui_icons::CLOSE
+        };
+        let side = ICON.min(rect.width().min(rect.height()) - 2.0 * BORDER);
+        if ghosts.len() == 1 && side >= 8.0 {
+            icon.paint(painter, rect.center(), side, PLACE_SIGN);
+        }
+    }
 }

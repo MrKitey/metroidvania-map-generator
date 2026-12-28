@@ -5,6 +5,7 @@ mod png;
 mod svg;
 
 use crate::biome::Biome;
+use crate::common::Notice;
 use crate::icon_lib::IconDef;
 use crate::layer::LayerStack;
 use crate::layout::Layout;
@@ -75,9 +76,9 @@ impl MapData<'_> {
     }
 }
 
-/// Asks where to save, then writes the zip. Returns the message to show, or None if the
+/// Asks where to save, then writes the zip. Returns the notice to show, or None if the
 /// dialog was cancelled. Blocks the app until the dialog is closed.
-pub fn save_with_dialog(map: &MapData) -> Option<String> {
+pub fn save_with_dialog(map: &MapData) -> Option<Notice> {
     let mut path = rfd::FileDialog::new()
         .add_filter(files::ZIP_FILTER, &[files::ZIP_EXT])
         .set_file_name(files::zip_name(map.seed))
@@ -85,14 +86,9 @@ pub fn save_with_dialog(map: &MapData) -> Option<String> {
     if path.extension().is_none() {
         path.set_extension(files::ZIP_EXT);
     }
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
     Some(match write_zip(&path, map) {
-        Ok(()) => status::exported(&name),
-        Err(e) => status::export_failed(e),
+        Ok(()) => Notice::done(status::MAP_EXPORTED, path.display()),
+        Err(e) => Notice::error(status::EXPORT_FAILED, e),
     })
 }
 

@@ -1,165 +1,181 @@
-//! Special Room tab: CRUD for icon definitions.
+//! Special rooms tab: CRUD for icon definitions.
 
+use crate::common::Notice;
 use crate::icon_lib::{self, IconDef};
 use crate::icons::Icons;
+use crate::layer::LayerStack;
+use crate::render::ui_icons;
+use crate::render::widgets::{self as w, Fold, PixelButton};
 use crate::settings::{MAX_ICON_SIZE, MIN_ICON_SIZE, clamp_icon_size};
 use crate::text::{files, settings as text, status};
-use crate::world::World;
-use egui::{Color32, Sense};
+use egui::{Id, Ui, Vec2};
 use std::path::{Path, PathBuf};
 
+const LABEL_W: f32 = 52.0;
+const PREVIEW: f32 = 64.0;
+const DROP_H: f32 = 52.0;
+
 pub struct IconsTab {
-    status: String,
+    /// Message to show over the map, taken by the app each frame.
+    pub notice: Option<Notice>,
+    /// Entry opened last. It receives a dropped image.
+    target: Option<String>,
 }
 
 impl IconsTab {
     pub fn new() -> IconsTab {
         IconsTab {
-            status: String::new(),
+            notice: None,
+            target: None,
         }
     }
 
-    pub fn take_status(&mut self) -> Option<String> {
-        if self.status.is_empty() {
-            None
-        } else {
-            Some(std::mem::take(&mut self.status))
+    /// Index of the entry that receives a dropped image: the one opened last, or the end.
+    fn drop_target(&self, list: &[IconDef]) -> usize {
+        self.target
+            .as_ref()
+            .and_then(|id| list.iter().position(|d| d.id == *id))
+            .unwrap_or(list.len().saturating_sub(1))
+    }
+
+    fn report(&mut self, result: Result<PathBuf, Box<dyn std::error::Error>>) {
+        if let Err(e) = result {
+            self.notice = Some(Notice::error(status::ICONS_FAILED, e));
         }
     }
 
     pub fn draw(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &mut Ui,
         list: &mut Vec<IconDef>,
-        world: &mut World,
+        layers: &mut LayerStack,
         icons: &mut Icons,
-        legend_icons: &mut Icons,
     ) {
         let mut remove = None;
         let mut changed = false;
-        let mut reload_ids = Vec::new();
+        let mut reload = None;
         let can_delete = list.len() > 1;
 
         for i in 0..list.len() {
-            let id_salt = list[i].id.clone();
-            let label = list[i].label.clone();
-            ui.push_id(i, |ui| {
-                egui::CollapsingHeader::new(label)
-                    .id_salt(id_salt)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(text::LABEL);
-                            if ui.text_edit_singleline(&mut list[i].label).changed() {
-                                changed = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(text::FILL);
-                            let mut rgb = [list[i].fill.r(), list[i].fill.g(), list[i].fill.b()];
-                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                list[i].fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                                changed = true;
-                            }
-                            ui.label(text::BORDER);
-                            let mut rgb =
-                                [list[i].border.r(), list[i].border.g(), list[i].border.b()];
-                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                list[i].border = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                                changed = true;
-                            }
-                        });
+            if i > 0 {
+                w::rule(ui);
+            }
+            let fold = Fold {
+                label: &list[i].label,
+                pixel: false,
+                note: "",
+                lead: w::BADGE,
+                default_open: false,
+            }
+            .show(ui, Id::unique(("special-room", &list[i].id)));
+            w::badge(ui.painter(), fold.lead, &list[i], icons);
+            if fold.just_opened {
+                self.target = Some(list[i].id.clone());
+            }
+            if !fold.open {
+                continue;
+            }
+            let droppable = i == self.drop_target(list);
+            let def = &mut list[i];
+            ui.push_id(def.id.clone(), |ui| {
+                w::fold_body(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let label = w::label_cell(ui, text::LABEL, LABEL_W);
+                        let width = ui.available_width();
+                        changed |= w::field(ui, &mut def.label, width, true)
+                            .labelled_by(label.id)
+                            .changed();
+                    });
+                    changed |= w::color_row(ui, text::FILL, LABEL_W, &mut def.fill);
+                    changed |= w::color_row(ui, text::BORDER, LABEL_W, &mut def.border);
 
-                        ui.horizontal(|ui| {
-                            if let Some(tex) = icons.get(ui.ctx(), &list[i].id, 32) {
-                                ui.image((tex.id(), egui::vec2(32.0, 32.0)));
-                            } else {
-                                ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::hover());
-                            }
-                            if ui.button(text::CHOOSE_FILE).clicked() {
-                                let picked = rfd::FileDialog::new()
+                    ui.horizontal_top(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(PREVIEW), egui::Sense::hover());
+                        w::badge(ui.painter(), rect, def, icons);
+                        ui.vertical(|ui| {
+                            let choose = PixelButton::new(text::CHOOSE_FILE).icon(&ui_icons::LOAD);
+                            if ui.add(choose).clicked()
+                                && let Some(path) = rfd::FileDialog::new()
                                     .add_filter(files::IMAGE_FILTER, files::IMAGE_EXTS)
-                                    .pick_file();
-                                if let Some(path) = picked {
-                                    match apply_image(&mut list[i], &path) {
-                                        Ok(()) => {
-                                            reload_ids.push(i);
-                                            changed = true;
-                                        }
-                                        Err(e) => self.status = status::error(e),
+                                    .pick_file()
+                            {
+                                match apply_image(def, &path) {
+                                    Ok(()) => reload = Some(i),
+                                    Err(e) => {
+                                        self.notice = Some(Notice::error(status::IMAGE_FAILED, e))
                                     }
                                 }
                             }
+                            w::hint(ui, text::ICON_FORMATS);
                         });
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut list[i].size,
-                                    MIN_ICON_SIZE..=MAX_ICON_SIZE,
-                                )
-                                .integer()
-                                .text(text::ICON_SIZE),
-                            )
-                            .changed()
-                        {
-                            list[i].size = clamp_icon_size(list[i].size);
-                            changed = true;
-                        }
-
-                        if ui
-                            .add_enabled(can_delete, egui::Button::new(text::DELETE))
-                            .clicked()
-                        {
+                    });
+                    if droppable {
+                        w::drop_zone(ui, text::DROP_IMAGE, DROP_H);
+                    }
+                    if w::count_row(
+                        ui,
+                        text::ICON_SIZE,
+                        LABEL_W,
+                        &mut def.size,
+                        MIN_ICON_SIZE..=MAX_ICON_SIZE,
+                    ) {
+                        def.size = clamp_icon_size(def.size);
+                        changed = true;
+                    }
+                    w::hint(ui, &text::range(MIN_ICON_SIZE, MAX_ICON_SIZE));
+                    ui.horizontal(|ui| {
+                        let delete = PixelButton::new(text::DELETE)
+                            .icon(&ui_icons::TRASH)
+                            .enabled(can_delete);
+                        if ui.add(delete).clicked() {
                             remove = Some(i);
                         }
+                        if !can_delete {
+                            w::hint(ui, text::TYPE_LAST);
+                        }
                     });
+                });
             });
         }
+        w::rule(ui);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let add = PixelButton::new(text::ADD).icon(&ui_icons::PLUS);
+            if ui.add(add).clicked() {
+                list.push(icon_lib::new_blank(list));
+                changed = true;
+            }
+        });
 
-        ui.separator();
-        if ui.button(text::ADD).clicked() {
-            list.push(icon_lib::new_blank(list));
+        if let Some(i) = reload {
+            icons.reload(&list[i]);
             changed = true;
         }
-
         if let Some(i) = remove {
-            if list.len() > 1 {
-                let removed = list.remove(i);
-                let valid: Vec<String> = list.iter().map(|d| d.id.clone()).collect();
-                world.clear_missing_icons(&valid);
-                let _ = std::fs::remove_file(removed.abs_path());
-                changed = true;
-            } else {
-                self.status = status::AT_LEAST_ONE_ICON.to_owned();
+            let removed = list.remove(i);
+            let valid: Vec<String> = list.iter().map(|d| d.id.clone()).collect();
+            for layer in layers.layers_mut() {
+                layer.world.clear_missing_icons(&valid);
             }
+            let _ = std::fs::remove_file(removed.abs_path());
+            changed = true;
         }
-
-        for i in reload_ids {
-            icons.reload(&list[i]);
-            legend_icons.reload(&list[i]);
-        }
-
         if changed {
             icons.sync(list);
-            legend_icons.sync(list);
-            self.status = match icon_lib::save(list) {
-                Ok(path) => status::saved_to(&path),
-                Err(e) => status::error(e),
-            };
+            self.report(icon_lib::save(list));
         }
-
-        if !self.status.is_empty() {
-            ui.label(self.status.as_str());
-        }
+        ui.add_space(12.0);
     }
 
-    /// Applies dropped image files when this tab is active.
-    /// Returns true when a drop was handled (so the project opener should skip).
+    /// Applies a dropped image when this tab is open.
+    /// Returns true when a drop was handled, so the project opener should skip.
     pub fn handle_drops(
         &mut self,
         dropped: &[PathBuf],
         list: &mut Vec<IconDef>,
         icons: &mut Icons,
-        legend_icons: &mut Icons,
     ) -> bool {
         let Some(path) = dropped.iter().find(|p| icon_lib::is_image_path(p)) else {
             return false;
@@ -167,17 +183,13 @@ impl IconsTab {
         if list.is_empty() {
             list.push(icon_lib::new_blank(list));
         }
-        let idx = list.len() - 1;
+        let idx = self.drop_target(list);
         match apply_image(&mut list[idx], path) {
             Ok(()) => {
                 icons.reload(&list[idx]);
-                legend_icons.reload(&list[idx]);
-                self.status = match icon_lib::save(list) {
-                    Ok(p) => status::saved_to(&p),
-                    Err(e) => status::error(e),
-                };
+                self.report(icon_lib::save(list));
             }
-            Err(e) => self.status = status::error(e),
+            Err(e) => self.notice = Some(Notice::error(status::IMAGE_FAILED, e)),
         }
         true
     }

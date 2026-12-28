@@ -1,12 +1,13 @@
 //! Skyline packer for the room sizes shown in the picker.
 
-use super::theme::PAD;
 use crate::layout::Layout;
 use crate::world::{Choice, Pick};
 use egui::{Rect, Vec2, pos2, vec2};
 
 /// Height in points of one cell in the room picker. The width follows the cell aspect.
-const PICKER_CELL: f32 = 20.0;
+const PICKER_CELL: f32 = 17.0;
+/// Free space between two rooms.
+const PAD: f32 = 6.0;
 /// Tallest a room is drawn in the picker, in cells. The real size is kept.
 const PICKER_MAX_H: u32 = 10;
 const EPS: f32 = 0.01;
@@ -34,7 +35,7 @@ pub(super) fn pack_rooms(
             )
         })
         .collect();
-    let limit = sizes.iter().fold((max_w - PAD).max(0.0), |m, s| m.max(s.x));
+    let limit = sizes.iter().fold(max_w.max(0.0), |m, s| m.max(s.x));
     let rects = pack_sizes(&sizes, limit);
     let bottom = rects.iter().fold(0.0f32, |m, r| m.max(r.max.y));
     let items = list

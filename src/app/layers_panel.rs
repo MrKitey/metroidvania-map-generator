@@ -1,275 +1,288 @@
-//! Layers tab: CRUD, reorder, visibility, lock, opacity.
+//! Layers tab: one card per layer, with order, visibility, lock and opacity.
 
 use super::History;
-use crate::icons::{self, UI_ICON_PX};
-use crate::layer::LayerStack;
+use crate::layer::{Layer, LayerStack};
+use crate::render::ui_icons::{self, ICON};
+use crate::render::widgets::{self as w, PixelButton};
+use crate::render::{BODY, SMALL};
 use crate::text::hud as t;
-use egui::{
-    Button, Color32, Context, Image, Response, RichText, Sense, TextureHandle, Ui, Vec2,
-    load::SizedTexture, vec2,
-};
+use egui::{Align, CursorIcon, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2, vec2};
 
-const ICON_SIZE: f32 = 14.0;
+const CARD_GAP: f32 = 8.0;
+const CARD_PAD: i8 = 8;
+/// Left side of the second and third rows, under the color sample.
+const INDENT: f32 = ICON + 8.0;
 
-/// UI textures for layer row actions.
-pub struct LayerIcons {
-    eye: TextureHandle,
-    eye_off: TextureHandle,
-    lock: TextureHandle,
-    lock_open: TextureHandle,
-    duplicate: TextureHandle,
-    delete: TextureHandle,
-}
-
-impl LayerIcons {
-    pub fn load(ctx: &Context) -> LayerIcons {
-        LayerIcons {
-            eye: load_ui_icon(
-                ctx,
-                "layer-eye",
-                include_bytes!("../../assets/icons/eye.svg"),
-            ),
-            eye_off: load_ui_icon(
-                ctx,
-                "layer-eye-off",
-                include_bytes!("../../assets/icons/eye-off.svg"),
-            ),
-            lock: load_ui_icon(
-                ctx,
-                "layer-lock",
-                include_bytes!("../../assets/icons/lock.svg"),
-            ),
-            lock_open: load_ui_icon(
-                ctx,
-                "layer-lock-open",
-                include_bytes!("../../assets/icons/lock-open.svg"),
-            ),
-            duplicate: load_ui_icon(
-                ctx,
-                "layer-duplicate",
-                include_bytes!("../../assets/icons/duplicate.svg"),
-            ),
-            delete: load_ui_icon(
-                ctx,
-                "layer-delete",
-                include_bytes!("../../assets/icons/delete.svg"),
-            ),
-        }
-    }
-}
-
-/// Rasterizes a Lucide SVG as white so egui tint follows the theme text color.
-fn load_ui_icon(ctx: &Context, name: &str, bytes: &[u8]) -> TextureHandle {
-    let svg = std::str::from_utf8(bytes)
-        .expect("utf8 svg")
-        .replace("currentColor", "white");
-    icons::texture_from_svg(ctx, name, svg.as_bytes(), UI_ICON_PX).expect(name)
-}
-
-fn layer_icon_button(ui: &mut Ui, tex: &TextureHandle, tip: &str) -> Response {
-    let image = SizedTexture::new(tex.id(), Vec2::splat(ICON_SIZE));
-    let button = Button::image(image).image_tint_follows_text_color(true);
-    ui.add(button).on_hover_text(tip)
-}
-
-fn layer_delete_button(ui: &mut Ui, tex: &TextureHandle) -> Response {
-    let image = Image::new(SizedTexture::new(tex.id(), Vec2::splat(ICON_SIZE)));
-    let button = Button::image(image).fill(Color32::from_rgb(180, 50, 50));
-    ui.add(button).on_hover_text(t::LAYER_DELETE)
+/// State of the tab kept between frames.
+#[derive(Default)]
+pub struct LayersTab {
+    /// Layer whose name is being typed.
+    renaming: Option<usize>,
+    /// Set when the name field must take the keyboard on its first frame.
+    focus: bool,
+    /// Layer dragged by its grip.
+    dragging: Option<usize>,
+    /// Undo snapshot already taken for the current opacity or order drag.
+    remembered: bool,
 }
 
 /// Result of one Layers tab frame.
+#[derive(Default)]
 pub struct LayersAction {
     pub changed: bool,
+    /// Layer with rooms to delete, once the user agrees.
+    pub confirm_delete: Option<usize>,
 }
 
-/// Layers list inside the Tools panel.
-pub fn draw_layers(
-    ui: &mut Ui,
-    layers: &mut LayerStack,
-    history: &mut History,
-    icons: &LayerIcons,
-) -> LayersAction {
-    let mut action = LayersAction { changed: false };
-    let mut delete_confirm: Option<usize> = None;
+/// What a card asks for, applied after the list is drawn.
+enum Ask {
+    Activate,
+    Duplicate,
+    Delete,
+}
 
-    {
-        let mut reorder: Option<(usize, usize)> = None;
-        let mut to_duplicate: Option<usize> = None;
-        let mut to_delete: Option<usize> = None;
-        let mut add = false;
-        let mut set_active: Option<usize> = None;
-        let len = layers.len();
-
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for i in 0..len {
-                let is_active = layers.active() == i;
-                ui.horizontal(|ui| {
-                    if is_active {
-                        let rect = ui.max_rect().expand2(vec2(4.0, 2.0));
-                        ui.painter()
-                            .rect_filled(rect, 3.0, ui.visuals().selection.bg_fill);
-                    }
-
-                    let grip =
-                        ui.add(egui::Label::new(RichText::new("=").strong()).sense(Sense::drag()));
-                    if grip.dragged()
-                        && let Some(pos) = ui.ctx().pointer_interact_pos()
-                    {
-                        let row_h = grip.rect.height() + ui.spacing().item_spacing.y;
-                        let rel = (pos.y - grip.rect.center().y) / row_h;
-                        let target = (i as f32 + rel).round().clamp(0.0, (len - 1) as f32) as usize;
-                        if target != i {
-                            reorder = Some((i, target));
-                        }
-                    }
-
-                    {
-                        let layer = &mut layers.layers_mut()[i];
-                        let mut rgb = layer.color;
-                        if ui.color_edit_button_srgb(&mut rgb).changed() {
-                            layer.color = rgb;
-                            action.changed = true;
-                        }
-
-                        let vis = if layer.visible {
-                            &icons.eye
-                        } else {
-                            &icons.eye_off
-                        };
-                        if layer_icon_button(ui, vis, t::LAYER_VISIBILITY).clicked() {
-                            layer.visible = !layer.visible;
-                            action.changed = true;
-                        }
-
-                        let lock = if layer.locked {
-                            &icons.lock
-                        } else {
-                            &icons.lock_open
-                        };
-                        if layer_icon_button(ui, lock, t::LAYER_LOCK).clicked() {
-                            layer.locked = !layer.locked;
-                            action.changed = true;
-                        }
-
-                        let name_id = ui.make_persistent_id(("layer-name", i));
-                        let editing = ui
-                            .ctx()
-                            .data(|d| d.get_temp::<bool>(name_id))
-                            .unwrap_or(false);
-                        if editing {
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut layer.name)
-                                    .desired_width(90.0)
-                                    .id_salt(("layer-edit", i)),
-                            );
-                            if response.lost_focus() {
-                                ui.ctx().data_mut(|d| d.insert_temp(name_id, false));
-                                if layer.name.trim().is_empty() {
-                                    layer.name = format!("Layer {i}");
-                                }
-                                action.changed = true;
-                            }
-                        } else {
-                            let response = ui
-                                .add(egui::Label::new(&layer.name).sense(Sense::click()))
-                                .on_hover_text("Click to rename");
-                            if response.clicked() {
-                                ui.ctx().data_mut(|d| d.insert_temp(name_id, true));
-                            }
-                        }
-
-                        let mut opacity_pct = layer.opacity * 100.0;
-                        ui.scope(|ui| {
-                            ui.set_max_width(56.0);
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut opacity_pct, 5.0..=100.0)
-                                        .show_value(false),
-                                )
-                                .changed()
-                            {
-                                layer.opacity = opacity_pct / 100.0;
-                                layer.clamp_opacity();
-                                action.changed = true;
-                            }
-                        });
-                    }
-
-                    if layer_icon_button(ui, &icons.duplicate, t::LAYER_DUPLICATE).clicked() {
-                        to_duplicate = Some(i);
-                    }
-                    if i != 0 && layer_delete_button(ui, &icons.delete).clicked() {
-                        to_delete = Some(i);
-                    }
-
-                    if !is_active
-                        && ui
-                            .small_button("Act")
-                            .on_hover_text(t::LAYER_SET_ACTIVE)
-                            .clicked()
-                    {
-                        set_active = Some(i);
-                    }
-                });
-            }
-        });
-
-        ui.separator();
-        if ui.button(t::LAYER_ADD).clicked() {
-            add = true;
-        }
-
-        if let Some((from, to)) = reorder {
-            history.remember(layers);
-            layers.reorder(from, to);
-            action.changed = true;
-        }
-        if let Some(idx) = to_duplicate {
-            history.remember(layers);
-            layers.duplicate(idx);
-            action.changed = true;
-        }
-        if let Some(idx) = set_active {
-            layers.set_active(idx);
-            action.changed = true;
-        }
-        if let Some(idx) = to_delete {
-            let has_rooms = !layers.layers()[idx].world.rooms.is_empty();
-            if has_rooms {
-                delete_confirm = Some(idx);
-            } else {
-                history.remember(layers);
-                if layers.remove(idx) {
-                    action.changed = true;
-                } else {
-                    history.forget();
-                }
+impl LayersTab {
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        layers: &mut LayerStack,
+        history: &mut History,
+    ) -> LayersAction {
+        let mut action = LayersAction::default();
+        let mut ask = None;
+        let mut cards = Vec::with_capacity(layers.len());
+        ui.spacing_mut().item_spacing.y = CARD_GAP;
+        ui.add_space(4.0);
+        for i in 0..layers.len() {
+            let active = layers.active() == i;
+            let card = ui.push_id(i, |ui| {
+                self.card(
+                    ui,
+                    &mut layers.layers_mut()[i],
+                    i,
+                    active,
+                    &mut action.changed,
+                )
+            });
+            cards.push(card.response.rect);
+            if let Some(asked) = card.inner {
+                ask = Some((i, asked));
             }
         }
-        if add {
+        let add = PixelButton::new(t::LAYER_ADD).icon(&ui_icons::PLUS);
+        ui.add_space(4.0);
+        if ui.add(add).clicked() {
             history.remember(layers);
             layers.add_empty();
             action.changed = true;
         }
-    }
+        ui.add_space(8.0);
 
-    if let Some(idx) = delete_confirm {
-        let confirmed = rfd::MessageDialog::new()
-            .set_title(t::LAYER_DELETE_TITLE)
-            .set_description(t::LAYER_DELETE_CONFIRM)
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show()
-            == rfd::MessageDialogResult::Yes;
-        if confirmed {
-            history.remember(layers);
-            if layers.remove(idx) {
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.dragging = None;
+            self.remembered = false;
+        }
+        if let (Some(from), Some(pos)) = (self.dragging, ui.ctx().pointer_interact_pos()) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            let to = cards.iter().filter(|r| r.center().y < pos.y).count();
+            // Counts the cards above the cursor. The dragged one does not push itself.
+            let to = to.saturating_sub(usize::from(to > from));
+            if to != from {
+                if !self.remembered {
+                    history.remember(layers);
+                    self.remembered = true;
+                }
+                layers.reorder(from, to);
+                self.dragging = Some(to);
                 action.changed = true;
-            } else {
-                history.forget();
             }
         }
+        match ask {
+            Some((i, Ask::Activate)) => {
+                layers.set_active(i);
+                action.changed = true;
+            }
+            Some((i, Ask::Duplicate)) => {
+                history.remember(layers);
+                layers.duplicate(i);
+                action.changed = true;
+            }
+            Some((i, Ask::Delete)) if layers.layers()[i].world.rooms.is_empty() => {
+                history.remember(layers);
+                layers.remove(i);
+                action.changed = true;
+            }
+            Some((i, Ask::Delete)) => action.confirm_delete = Some(i),
+            None => {}
+        }
+        action
     }
 
-    action
+    fn card(
+        &mut self,
+        ui: &mut Ui,
+        layer: &mut Layer,
+        i: usize,
+        active: bool,
+        changed: &mut bool,
+    ) -> Option<Ask> {
+        let theme = w::colors(ui);
+        let (fill, border) = if active || self.dragging == Some(i) {
+            (theme.raised, theme.accent)
+        } else {
+            (theme.panel, theme.border)
+        };
+        Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(w::BORDER, border))
+            .inner_margin(Margin::same(CARD_PAD))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                let ask = self.name_row(ui, layer, i, changed);
+                opacity_row(ui, layer, changed);
+                let activate = ui
+                    .horizontal(|ui| {
+                        ui.set_min_height(w::ROW);
+                        ui.add_space(INDENT);
+                        state_row(ui, layer.locked, active)
+                    })
+                    .inner;
+                ask.or(activate.then_some(Ask::Activate))
+            })
+            .inner
+    }
+
+    fn name_row(
+        &mut self,
+        ui: &mut Ui,
+        layer: &mut Layer,
+        i: usize,
+        changed: &mut bool,
+    ) -> Option<Ask> {
+        let theme = w::colors(ui);
+        let mut ask = None;
+        ui.horizontal(|ui| {
+            let (grip, response) = ui.allocate_exact_size(vec2(ICON, w::ROW), Sense::drag());
+            let color = if response.hovered() {
+                theme.text
+            } else {
+                theme.muted
+            };
+            ui_icons::GRIP.paint(ui.painter(), grip.center(), ICON, color);
+            if response.drag_started() {
+                self.dragging = Some(i);
+            }
+            response
+                .on_hover_cursor(CursorIcon::Grab)
+                .on_hover_text(t::LAYER_DRAG);
+            *changed |=
+                w::color_button(ui, Vec2::splat(w::BADGE), &mut layer.color, t::LAYER_COLOR);
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let first = i == 0;
+                let tip = if first {
+                    t::LAYER_KEEP_FIRST
+                } else {
+                    t::LAYER_DELETE
+                };
+                if w::row_icon(ui, &ui_icons::TRASH, tip, false, !first).clicked() {
+                    ask = Some(Ask::Delete);
+                }
+                if w::row_icon(ui, &ui_icons::COPY, t::LAYER_DUPLICATE, false, true).clicked() {
+                    ask = Some(Ask::Duplicate);
+                }
+                let (icon, tip) = if layer.locked {
+                    (&ui_icons::LOCK, t::LAYER_UNLOCK)
+                } else {
+                    (&ui_icons::UNLOCK, t::LAYER_LOCK)
+                };
+                if w::row_icon(ui, icon, tip, layer.locked, true).clicked() {
+                    layer.locked = !layer.locked;
+                    *changed = true;
+                }
+                let (icon, tip) = if layer.visible {
+                    (&ui_icons::EYE, t::LAYER_HIDE)
+                } else {
+                    (&ui_icons::EYE_OFF, t::LAYER_SHOW)
+                };
+                if w::row_icon(ui, icon, tip, !layer.visible, true).clicked() {
+                    layer.visible = !layer.visible;
+                    *changed = true;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    self.name(ui, layer, i, changed);
+                });
+            });
+        });
+        ask
+    }
+
+    fn name(&mut self, ui: &mut Ui, layer: &mut Layer, i: usize, changed: &mut bool) {
+        if self.renaming != Some(i) {
+            let label = egui::Label::new(RichText::new(&layer.name).size(BODY))
+                .truncate()
+                .sense(Sense::click());
+            if ui.add(label).on_hover_text(t::LAYER_RENAME).clicked() {
+                self.renaming = Some(i);
+                self.focus = true;
+            }
+            return;
+        }
+        let width = ui.available_width();
+        let response = w::field(ui, &mut layer.name, width, true);
+        if std::mem::take(&mut self.focus) {
+            response.request_focus();
+        } else if !response.has_focus() {
+            self.renaming = None;
+            if layer.name.trim().is_empty() {
+                layer.name = format!("Layer {i}");
+            }
+            *changed = true;
+        }
+    }
+}
+
+fn opacity_row(ui: &mut Ui, layer: &mut Layer, changed: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(w::ROW);
+        ui.add_space(INDENT);
+        w::hint(ui, t::LAYER_OPACITY);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut percent = (layer.opacity * 100.0).round();
+            let (rect, _) = ui.allocate_exact_size(vec2(44.0, w::ROW), Sense::hover());
+            ui.painter().text(
+                rect.right_center(),
+                egui::Align2::RIGHT_CENTER,
+                format!("{percent} %"),
+                egui::FontId::proportional(SMALL),
+                w::colors(ui).text,
+            );
+            let width = ui.available_width();
+            if w::slider(ui, &mut percent, 5.0..=100.0, width, t::LAYER_OPACITY).changed() {
+                layer.opacity = percent / 100.0;
+                layer.clamp_opacity();
+                *changed = true;
+            }
+        });
+    });
+}
+
+/// Tells that the layer is active, or offers to make it so.
+fn state_row(ui: &mut Ui, locked: bool, active: bool) -> bool {
+    if !active {
+        return ui
+            .add(PixelButton::new(t::LAYER_SET_ACTIVE).flat())
+            .clicked();
+    }
+    let accent = w::colors(ui).accent;
+    let (icon, text) = if locked {
+        (&ui_icons::LOCK, t::LAYER_ACTIVE_LOCKED)
+    } else {
+        (&ui_icons::CARET, t::LAYER_ACTIVE)
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(ICON), Sense::hover());
+    icon.paint(ui.painter(), rect.center(), ICON, accent);
+    ui.label(RichText::new(text).size(SMALL).color(accent));
+    false
 }

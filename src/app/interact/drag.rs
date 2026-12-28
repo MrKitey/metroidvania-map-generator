@@ -3,7 +3,7 @@
 use super::super::History;
 use super::{Interaction, Moving, Pointer};
 use crate::layer::LayerStack;
-use crate::render::{Ghost, Picker};
+use crate::render::Ghost;
 use crate::world::{Choice, Pick};
 use egui::{Context, CursorIcon};
 
@@ -109,14 +109,12 @@ impl Interaction {
         &self,
         ctx: &Context,
         p: &Pointer,
-        picker: Option<&Picker>,
-        ghost: Option<&Ghost>,
-        move_ghosts: &[Ghost],
+        ghosts: &[Ghost],
         hovered: Option<(usize, usize)>,
     ) {
         let moving = self.moving.is_some() || self.moving_layer.is_some();
-        let blocked = ghost.is_some_and(|g| !g.free) || move_ghosts.iter().any(|g| !g.free);
-        let icon = if self.paint_biome.is_some() {
+        let blocked = ghosts.iter().any(|g| !g.free);
+        let icon = if self.paint_biome.is_some() && p.on_map && self.placing.is_none() {
             CursorIcon::Cell
         } else if self.selecting.is_some() {
             CursorIcon::Crosshair
@@ -129,9 +127,9 @@ impl Interaction {
         } else if moving || self.placing.is_some() {
             if blocked {
                 CursorIcon::NotAllowed
-            } else if moving && !move_ghosts.is_empty() {
+            } else if moving && !ghosts.is_empty() {
                 CursorIcon::Move
-            } else if ghost.is_some() {
+            } else if !ghosts.is_empty() {
                 CursorIcon::Crosshair
             } else if moving {
                 CursorIcon::NotAllowed
@@ -140,16 +138,11 @@ impl Interaction {
             }
         } else if self.panning {
             CursorIcon::Move
-        } else if p.over_seed
-            || p.over_legend
-            || picker.is_some_and(|ui| ui.items.iter().any(|(_, r)| r.contains(p.pos)))
-        {
-            CursorIcon::PointingHand
+        } else if !p.on_map {
+            // The panels, the palette and the messages set their own cursor.
+            return;
         } else if hovered.is_some() {
             CursorIcon::Grab
-        } else if !p.on_map_rect {
-            // Leave the cursor to egui widgets in the header and side panels.
-            return;
         } else {
             CursorIcon::Default
         };
@@ -190,7 +183,7 @@ fn drag_rooms(
             .collect();
         return Some(ghosts);
     }
-    if p.on_map() && delta != (0, 0) && world.can_move_rooms(moves) {
+    if p.on_map && delta != (0, 0) && world.can_move_rooms(moves) {
         history.remember(layers);
         layers.layers_mut()[layer].world.move_rooms(moves);
     }

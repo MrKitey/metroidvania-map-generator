@@ -1,159 +1,156 @@
-//! Biomes panel: one folding entry per biome, plus add, import and save.
+//! Biomes tab: one folding entry per biome, plus add and import.
 
 use crate::biome::{self, Biome, MAX_COUNT, MIN_CORRIDORS};
-use crate::common::SettingsAction;
+use crate::common::{Notice, SettingsAction};
+use crate::layer::LayerStack;
+use crate::render::ui_icons;
+use crate::render::widgets::{self as w, Fold, PixelButton};
 use crate::text::{biomes, files, rooms, settings as text, status};
-use crate::world::World;
+use egui::{Id, Ui};
+
+const LABEL_W: f32 = 52.0;
+const COUNT_LABEL_W: f32 = 108.0;
 
 pub struct BiomesTab {
-    status: String,
+    /// Message to show over the map, taken by the app each frame.
+    pub notice: Option<Notice>,
 }
 
 impl BiomesTab {
     pub fn new() -> BiomesTab {
-        BiomesTab {
-            status: String::new(),
-        }
+        BiomesTab { notice: None }
     }
 
-    /// Returns `Regenerate` only after a successful import.
+    /// Returns the imported biomes, applied by the app after an undo snapshot.
     pub fn draw(
         &mut self,
-        ui: &mut egui::Ui,
+        ui: &mut Ui,
         biomes_list: &mut Vec<Biome>,
-        world: &mut World,
-    ) -> Option<SettingsAction> {
-        let mut action = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                action = self.draw_list(ui, biomes_list, world);
-            });
-        action
-    }
-
-    fn draw_list(
-        &mut self,
-        ui: &mut egui::Ui,
-        biomes_list: &mut Vec<Biome>,
-        world: &mut World,
+        layers: &mut LayerStack,
     ) -> Option<SettingsAction> {
         let mut action = None;
         let mut remove = None;
         let mut changed = false;
-        let can_delete = biomes_list.len() > 1;
+        let last = biomes_list.len() <= 1;
 
         for (i, b) in biomes_list.iter_mut().enumerate() {
-            let used = world.uses_biome(i);
+            if i > 0 {
+                w::rule(ui);
+            }
+            let fold = Fold {
+                label: &b.name,
+                pixel: false,
+                note: "",
+                lead: w::SWATCH,
+                default_open: false,
+            }
+            .show(ui, Id::unique(("biome", i)));
+            w::swatch(ui.painter(), fold.lead, b.fill, w::colors(ui).muted);
+            if !fold.open {
+                continue;
+            }
+            // A room of any layer may use the biome, not only the active one.
+            let used = layers.layers().iter().any(|l| l.world.uses_biome(i));
             ui.push_id(i, |ui| {
-                egui::CollapsingHeader::new(b.name.clone())
-                    .id_salt(i)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(text::NAME);
-                            if ui.text_edit_singleline(&mut b.name).changed() {
-                                changed = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(text::COLOR);
-                            let mut rgb = [b.fill.r(), b.fill.g(), b.fill.b()];
-                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                b.fill = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                                changed = true;
-                            }
-                        });
-                        if count_slider_changed(ui, rooms::SECRET_ROOMS, 0, &mut b.secrets) {
-                            changed = true;
+                w::fold_body(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let label = w::label_cell(ui, text::NAME, LABEL_W);
+                        let width = ui.available_width();
+                        changed |= w::field(ui, &mut b.name, width, true)
+                            .labelled_by(label.id)
+                            .changed();
+                    });
+                    changed |= w::color_row(ui, text::COLOR, LABEL_W, &mut b.fill);
+                    ui.add_space(4.0);
+                    w::hint(ui, &text::per_biome(0, MAX_COUNT));
+                    for (name, min, value) in [
+                        (rooms::SECRET_ROOMS, 0, &mut b.secrets),
+                        (rooms::BOSS_ROOMS, 0, &mut b.bosses),
+                        (rooms::SAVE_ROOMS, 0, &mut b.saves),
+                        (rooms::PORTAL_ROOMS, 0, &mut b.portals),
+                        (rooms::CORRIDORS, MIN_CORRIDORS, &mut b.corridors),
+                    ] {
+                        changed |= w::count_row(ui, name, COUNT_LABEL_W, value, min..=MAX_COUNT);
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let mut delete = PixelButton::new(text::DELETE).enabled(!last && !used);
+                        if !last && !used {
+                            delete = delete.icon(&ui_icons::TRASH);
                         }
-                        if count_slider_changed(ui, rooms::BOSS_ROOMS, 0, &mut b.bosses) {
-                            changed = true;
-                        }
-                        if count_slider_changed(ui, rooms::SAVE_ROOMS, 0, &mut b.saves) {
-                            changed = true;
-                        }
-                        if count_slider_changed(ui, rooms::PORTAL_ROOMS, 0, &mut b.portals) {
-                            changed = true;
-                        }
-                        if count_slider_changed(
-                            ui,
-                            rooms::CORRIDORS,
-                            MIN_CORRIDORS,
-                            &mut b.corridors,
-                        ) {
-                            changed = true;
-                        }
-                        if ui
-                            .add_enabled(can_delete && !used, egui::Button::new(text::DELETE))
-                            .clicked()
-                        {
+                        if ui.add(delete).clicked() {
                             remove = Some(i);
                         }
+                        if used {
+                            w::hint(ui, text::BIOME_USED);
+                        } else if last {
+                            w::hint(ui, text::BIOME_LAST);
+                        }
                     });
+                });
             });
         }
-        ui.separator();
+        w::rule(ui);
+        ui.add_space(12.0);
 
         ui.horizontal(|ui| {
-            if ui.button(text::ADD).clicked() {
+            ui.add_space(8.0);
+            let add = PixelButton::new(text::ADD).icon(&ui_icons::PLUS);
+            if ui.add(add).clicked() {
                 biomes_list.push(Biome::new(biomes::NEW, 128, 128, 128));
                 changed = true;
             }
-            if ui.button(text::IMPORT).clicked() {
-                let picked = rfd::FileDialog::new()
+            let import = PixelButton::new(text::IMPORT).icon(&ui_icons::LOAD);
+            if ui.add(import).clicked()
+                && let Some(path) = rfd::FileDialog::new()
                     .add_filter(files::JSON_FILTER, &[files::JSON_EXT])
-                    .pick_file();
-                if let Some(path) = picked {
-                    match biome::read(&path) {
-                        Ok(list) => {
-                            *biomes_list = list;
-                            action = Some(SettingsAction::Regenerate);
-                            self.status = match biome::save(biomes_list) {
-                                Ok(_) => status::imported(&path),
-                                Err(e) => status::error(e),
-                            };
-                        }
-                        Err(e) => self.status = status::error(e),
+                    .pick_file()
+            {
+                match biome::read(&path) {
+                    // The active layer is rebuilt. The other ones keep their rooms.
+                    Ok(list) if list.len() < biomes_needed(layers) => {
+                        let detail = status::too_few_biomes(biomes_needed(layers));
+                        self.notice = Some(Notice::error(status::IMPORT_FAILED, detail));
                     }
+                    Ok(list) => action = Some(SettingsAction::ImportBiomes(list, path)),
+                    Err(e) => self.notice = Some(Notice::error(status::IMPORT_FAILED, e)),
                 }
             }
         });
+        ui.add_space(12.0);
 
         if let Some(i) = remove {
-            if biomes_list.len() > 1 && !world.uses_biome(i) {
-                biomes_list.remove(i);
-                world.reindex_after_biome_removal(i);
-                changed = true;
-            } else if biomes_list.len() <= 1 {
-                self.status = status::AT_LEAST_ONE_BIOME.to_owned();
+            biomes_list.remove(i);
+            for layer in layers.layers_mut() {
+                layer.world.reindex_after_biome_removal(i);
             }
+            changed = true;
         }
-        if changed {
-            self.status = match biome::save(biomes_list) {
-                Ok(path) => status::saved_to(&path),
-                Err(e) => status::error(e),
-            };
-        }
-        if !self.status.is_empty() {
-            ui.label(self.status.as_str());
+        if changed && let Err(e) = biome::save(biomes_list) {
+            self.notice = Some(Notice::error(status::BIOMES_FAILED, e));
         }
         action
     }
 }
 
-fn count_slider_changed(ui: &mut egui::Ui, label: &str, min: u32, value: &mut u32) -> bool {
-    ui.add(
-        egui::Slider::new(value, min..=MAX_COUNT)
-            .integer()
-            .text(label),
-    )
-    .changed()
+/// Smallest biome count that covers the rooms of the inactive layers.
+fn biomes_needed(layers: &LayerStack) -> usize {
+    layers
+        .layers()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != layers.active())
+        .flat_map(|(_, layer)| &layer.world.rooms)
+        .map(|room| room.biome + 1)
+        .max()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::biome::Biome;
+    use crate::world::World;
 
     fn input(time: f64) -> egui::RawInput {
         egui::RawInput {
@@ -172,12 +169,12 @@ mod tests {
         events: Vec<egui::Event>,
         tab: &mut BiomesTab,
         list: &mut Vec<Biome>,
-        world: &mut World,
+        layers: &mut LayerStack,
     ) -> egui::FullOutput {
         let mut input = input(time);
         input.events = events;
         ctx.run_ui(input, |ui| {
-            tab.draw(ui, list, world);
+            tab.draw(ui, list, layers);
         })
     }
 
@@ -224,25 +221,43 @@ mod tests {
     #[test]
     fn renaming_a_biome_keeps_its_section_open() {
         let ctx = egui::Context::default();
+        crate::render::install_fonts(&ctx);
         let mut list = vec![Biome::new("Castle", 1, 2, 3)];
         let mut tab = BiomesTab::new();
-        let mut world = World::default();
+        let mut layers = LayerStack::from_world(World::default());
 
-        let closed = draw(&ctx, 0.0, Vec::new(), &mut tab, &mut list, &mut world);
+        let closed = draw(&ctx, 0.0, Vec::new(), &mut tab, &mut list, &mut layers);
         let header = text_center(&closed, "Castle").unwrap();
         closed.drop_without_applying_deltas();
 
-        draw(&ctx, 0.05, click(header), &mut tab, &mut list, &mut world)
+        draw(&ctx, 0.05, click(header), &mut tab, &mut list, &mut layers)
             .drop_without_applying_deltas();
-        let open = draw(&ctx, 1.0, Vec::new(), &mut tab, &mut list, &mut world);
+        let open = draw(&ctx, 1.0, Vec::new(), &mut tab, &mut list, &mut layers);
         let name_visible = shows(&open, text::NAME);
         open.drop_without_applying_deltas();
         assert!(name_visible);
 
         list[0].name.push('x');
-        let renamed = draw(&ctx, 2.0, Vec::new(), &mut tab, &mut list, &mut world);
+        let renamed = draw(&ctx, 2.0, Vec::new(), &mut tab, &mut list, &mut layers);
         let name_still_visible = shows(&renamed, text::NAME);
         renamed.drop_without_applying_deltas();
         assert!(name_still_visible);
+    }
+
+    #[test]
+    fn an_import_must_cover_the_biomes_of_the_other_layers() {
+        let mut world = World::default();
+        world.place_manual(
+            (0, 0),
+            (1, 1),
+            crate::world::RoomKind::Normal,
+            None,
+            Some(4),
+        );
+        let mut layers = LayerStack::from_world(world);
+        // The active layer is rebuilt by the import, so it needs nothing.
+        assert_eq!(biomes_needed(&layers), 0);
+        layers.add_empty();
+        assert_eq!(biomes_needed(&layers), 5);
     }
 }

@@ -29,23 +29,13 @@ impl RecentEntry {
         }
     }
 
-    /// Menu label: `Name - YYYY-MM-DD HH:MM`.
-    pub fn label(&self) -> String {
-        let date = display_modified(&self.modified_at);
-        if date.is_empty() {
-            self.name.clone()
-        } else {
-            format!("{} - {}", self.name, date)
+    /// Last save as `YYYY-MM-DD HH:MM`, or nothing when it is unknown.
+    pub fn date(&self) -> String {
+        let iso = &self.modified_at;
+        match (iso.get(..10), iso.get(10..11), iso.get(11..16)) {
+            (Some(day), Some("T"), Some(time)) => format!("{day} {time}"),
+            _ => String::new(),
         }
-    }
-}
-
-/// Turns `2026-03-21T20:57:00Z` into `2026-03-21 20:57`.
-fn display_modified(iso: &str) -> String {
-    if iso.len() >= 16 && iso.as_bytes().get(10) == Some(&b'T') {
-        format!("{} {}", &iso[..10], &iso[11..16])
-    } else {
-        String::new()
     }
 }
 
@@ -160,26 +150,16 @@ fn write_recent(dir: &Path, entries: &[RecentEntry]) -> Result<(), Box<dyn Error
 }
 
 #[cfg(test)]
-mod label_tests {
+mod date_tests {
     use super::*;
 
     #[test]
-    fn label_uses_name_and_date() {
-        let entry = RecentEntry {
-            path: PathBuf::from("/tmp/castle.mmg"),
-            name: "Castle".into(),
-            modified_at: "2026-03-21T20:57:00Z".into(),
-        };
-        assert_eq!(entry.label(), "Castle - 2026-03-21 20:57");
-    }
-
-    #[test]
-    fn label_without_date_is_name_only() {
-        let entry = RecentEntry {
-            path: PathBuf::from("/tmp/castle.mmg"),
-            name: "Castle".into(),
-            modified_at: String::new(),
-        };
-        assert_eq!(entry.label(), "Castle");
+    fn date_is_short_or_empty() {
+        let mut entry = RecentEntry::from_path(PathBuf::from("/tmp/castle.mmg"));
+        assert_eq!(entry.date(), "");
+        entry.modified_at = "2026-03-21T20:57:00Z".into();
+        assert_eq!(entry.date(), "2026-03-21 20:57");
+        entry.modified_at = "yesterday".into();
+        assert_eq!(entry.date(), "");
     }
 }

@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod biomes;
+pub mod dialogs;
 pub mod files;
 pub mod hud;
 pub mod icons;

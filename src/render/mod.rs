@@ -1,20 +1,25 @@
 //! Drawing of the whole frame: the map, then the screen overlays.
 
 mod hud;
-mod legend;
 mod map;
 mod pack;
+mod palette;
 mod picker;
 mod theme;
+pub mod ui_icons;
+pub mod widgets;
 
-pub use hud::{COPIED_TIME, Hud, draw_help, draw_notice};
-pub use legend::RoomLegend;
+pub use hud::{COPIED_TIME, draw_help};
 pub use map::{
     MapView, door_rect, draw_grid, draw_layer_group, draw_map_opacity, layer_label_rects,
     line_thickness, room_icons, room_rect,
 };
-pub use picker::{Ghost, Picker, draw_drag_outline, draw_room_list};
-pub use theme::{BACKGROUND, BUTTON_BG, BUTTON_HOVER, background, door_color, room_style};
+pub use palette::Palette;
+pub use picker::{Ghost, draw_drag_outline, draw_room_list};
+pub use theme::{
+    BODY, LABEL, SCRIM, SMALL, apply_theme, door_color, install_fonts, pixel_font, room_style,
+    tokens,
+};
 
 use crate::biome::Biome;
 use crate::icon_lib::IconDef;
@@ -22,11 +27,11 @@ use crate::icons::Icons;
 use crate::layer::LayerStack;
 use crate::layout::Layout;
 use crate::view::View;
-use egui::{Color32, CursorIcon, FontId, Rect, Stroke, StrokeKind, Ui, vec2};
+use egui::{Color32, FontId, Rect, Stroke, StrokeKind, Ui};
 
-pub(super) fn text_width(ctx: &egui::Context, text: &str, size: f32) -> f32 {
+pub fn text_width(ctx: &egui::Context, text: &str, font: FontId) -> f32 {
     ctx.fonts_mut(|f| {
-        f.layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::WHITE)
+        f.layout_no_wrap(text.to_owned(), font, Color32::WHITE)
             .size()
             .x
     })
@@ -37,24 +42,23 @@ pub struct Frame<'a> {
     pub layout: &'a Layout,
     pub view: &'a View,
     pub map_rect: Rect,
-    pub hud: &'a Hud,
-    pub legend: &'a RoomLegend,
-    pub hovered: Option<usize>,
-    /// Layer index of the hovered room, for tooltip lookup.
-    pub hovered_layer: Option<usize>,
+    /// Layer and room under the cursor.
+    pub hovered: Option<(usize, usize)>,
     pub grid: bool,
-    /// Layer group fill, border and name labels.
+    /// Layer group fill and border.
     pub layer_frames: bool,
-    /// Room being placed, if any.
-    pub ghost: Option<Ghost>,
-    /// Rooms being dragged, drawn together in green or red.
-    pub move_ghosts: Vec<Ghost>,
+    /// Layer names to draw, with their place on screen.
+    pub labels: &'a [(usize, Rect)],
+    /// Rooms being placed or dragged, drawn together as free or blocked.
+    pub ghosts: &'a [Ghost],
+    /// True while a new room is placed, false while rooms are moved.
+    pub placing: bool,
     /// Rooms highlighted by the selection rectangle.
     pub selected: &'a [usize],
     /// Selection rectangle, in screen points, while the button is held.
     pub select_rect: Option<Rect>,
-    /// Icon id being dragged from the room type legend, if any.
-    pub dragged_icon: Option<String>,
+    /// Icon id being dragged from the palette, if any.
+    pub dragged_icon: Option<&'a str>,
     /// Biome currently used for paint mode, if any.
     pub paint_biome: Option<usize>,
     /// Special-room library used for colors and the drag preview.
@@ -70,50 +74,46 @@ fn visible_area(view: &View, map: Rect) -> Rect {
     Rect::from_min_max(a.to_pos2(), b.to_pos2()).expand(1.0)
 }
 
-/// Draws every visible layer, then overlays.
+/// Draws every visible layer, then what follows the cursor.
 pub fn draw_layers(
     ui: &mut Ui,
     layers: &LayerStack,
     biomes: &[Biome],
     f: &Frame,
     icons: &mut Icons,
-    legend_icons: &mut Icons,
 ) {
+    let t = tokens(f.dark);
+    let ctx = ui.ctx().clone();
     let painter = ui.painter().with_clip_rect(f.map_rect);
-    painter.rect_filled(f.map_rect, 0.0, theme::background(f.dark));
+    painter.rect_filled(f.map_rect, 0.0, t.map);
     let area = visible_area(f.view, f.map_rect);
     if f.grid {
         draw_grid(&painter, f.layout, f.view, f.map_rect, area, f.dark);
     }
     let active = layers.active();
+    // The brush only paints an unlocked active layer.
+    let painted = f
+        .paint_biome
+        .zip(f.hovered)
+        .filter(|&(_, (layer, _))| layer == active && !layers.is_active_locked());
     for (i, layer) in layers.layers().iter().enumerate() {
         if !layer.visible {
             continue;
         }
         if f.layer_frames {
-            draw_layer_group(
-                &painter,
-                ui.ctx(),
-                layer,
-                i == active,
-                f.layout,
-                f.view,
-                f.map_rect,
-            );
+            draw_layer_group(&painter, layer, i == active, f.layout, f.view, f.map_rect);
         }
-        let selected = if i == active { f.selected } else { &[][..] };
-        let hovered = if f.hovered_layer == Some(i) {
-            f.hovered
-        } else {
-            None
-        };
         let view = MapView {
             view: f.view,
             map: f.map_rect,
             scale: f.view.scale,
             visible: Some(area),
-            hovered,
-            selected,
+            hovered: f
+                .hovered
+                .filter(|&(li, _)| li == i && painted.is_none())
+                .map(|(_, ri)| ri),
+            selected: if i == active { f.selected } else { &[] },
+            selected_border: t.text,
             opacity: layer.opacity,
         };
         draw_map_opacity(
@@ -126,70 +126,41 @@ pub fn draw_layers(
             icons,
         );
     }
-    if let Some(g) = &f.ghost {
-        picker::draw_ghost(&painter, g, f.layout, f.view, f.map_rect);
-    }
-    for g in &f.move_ghosts {
-        picker::draw_ghost(&painter, g, f.layout, f.view, f.map_rect);
-    }
+    map::draw_layer_labels(&painter, layers, f.labels);
+    picker::draw_ghosts(&painter, f.ghosts, f.layout, f.view, f.map_rect);
     if let Some(rect) = f.select_rect {
-        let (fill, stroke) = if f.dark {
-            (
-                Color32::from_rgba_unmultiplied(255, 255, 255, 30),
-                Color32::WHITE,
-            )
-        } else {
-            (
-                Color32::from_rgba_unmultiplied(0, 0, 0, 30),
-                Color32::from_rgb(40, 40, 55),
-            )
-        };
-        painter.rect_filled(rect, 0.0, fill);
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, stroke), StrokeKind::Inside);
+        painter.rect_filled(rect, 0.0, t.text.gamma_multiply(0.12));
+        widgets::dashed_rect(&painter, rect, 1.0, t.text);
+        hud::draw_selection_label(&ctx, f.selected.len());
     }
 
-    legend::draw_legends(ui, biomes, f.legend, legend_icons, f.paint_biome);
-    hud::draw_rooms(ui, f.hud, f.dark);
-    hud::draw_seed(ui, f.hud, f.dark);
-    if let (Some(li), Some(ri)) = (f.hovered_layer, f.hovered) {
+    if let Some(icon) = f.dragged_icon {
+        palette::draw_dragged_icon(&ctx, icon, f.special, icons);
+    } else if !f.ghosts.is_empty() {
+        hud::draw_ghost_label(&ctx, f.ghosts, f.placing, f.layout);
+    } else if let Some((biome, (li, ri))) = painted {
         let room = &layers.layers()[li].world.rooms[ri];
-        hud::draw_tooltip(ui, room, biomes, f.special, f.layout);
+        let world = room_rect(room, f.layout);
+        let rect = map::to_screen(f.view, f.map_rect, world);
+        painter.rect(
+            rect,
+            0.0,
+            biomes[biome].fill,
+            Stroke::new(widgets::BORDER, t.accent),
+            StrokeKind::Inside,
+        );
+        painter.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0, Color32::BLACK),
+            StrokeKind::Outside,
+        );
+        let same = room.biome == biome;
+        hud::draw_paint_label(&ctx, &biomes[room.biome], &biomes[biome], same);
+    } else if let Some((li, ri)) = f.hovered
+        && f.select_rect.is_none()
+    {
+        let room = &layers.layers()[li].world.rooms[ri];
+        hud::draw_tooltip(&ctx, room, biomes, f.special, f.layout);
     }
-    if let Some(g) = &f.ghost {
-        hud::draw_ghost_label(ui, g, f.layout);
-    } else if let [g] = f.move_ghosts.as_slice() {
-        hud::draw_ghost_label(ui, g, f.layout);
-    }
-    if let Some(icon) = &f.dragged_icon {
-        legend::draw_dragged_icon(ui, icon, f.special, legend_icons);
-    }
-}
-
-/// UI theme, including the map canvas fill used by the central panel.
-pub fn apply_theme(ctx: &egui::Context, dark: bool) {
-    let mut visuals = if dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    if dark {
-        visuals.panel_fill = BACKGROUND;
-        visuals.window_fill = egui::Color32::from_rgb(20, 20, 28);
-        visuals.extreme_bg_color = BACKGROUND;
-        visuals.widgets.inactive.bg_fill = BUTTON_BG;
-        visuals.widgets.hovered.bg_fill = BUTTON_HOVER;
-        visuals.widgets.active.bg_fill = BUTTON_HOVER;
-    } else {
-        visuals.panel_fill = egui::Color32::from_rgb(236, 236, 242);
-        visuals.window_fill = egui::Color32::from_rgb(248, 248, 252);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(220, 220, 228);
-        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(220, 220, 230);
-        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(200, 200, 214);
-        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(200, 200, 214);
-    }
-    visuals.interact_cursor = Some(CursorIcon::PointingHand);
-    ctx.set_visuals(visuals);
-    ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = vec2(8.0, 6.0);
-    });
 }

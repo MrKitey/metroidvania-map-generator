@@ -2,26 +2,33 @@
 
 mod fields;
 mod icons_tab;
+mod pending;
 mod settings_tab;
 mod widgets;
 
-use crate::common::SettingsAction;
+use crate::common::{Notice, SettingsAction};
+use crate::render::widgets as w;
 use crate::settings::{self, Settings as Saved};
-use crate::text::{self, status};
+use crate::text::{settings as text, status};
 use crate::world::Sizes;
+use egui::{Frame, Margin};
 use fields::Fields;
-pub use fields::{MAX_ROOM_SIDE, SizeFields};
+pub use fields::SizeFields;
 pub use icons_tab::IconsTab;
-pub use widgets::{PANEL_W, size_list};
+pub use pending::{Generated, Pending};
+pub use widgets::size_list;
+
+/// Default and smallest width of the side panels, in points.
+pub const PANEL_W: f32 = 320.0;
+pub const PANEL_MIN_W: f32 = 280.0;
 
 pub struct Settings {
     pub open: bool,
     fields: Fields,
     /// Shows the current seed, can be edited and applied with "Use seed".
     seed: String,
-    /// Feedback message shown at the bottom of the panel.
-    pub status: String,
-    pub icons_tab: IconsTab,
+    /// Message to show over the map, taken by the app each frame.
+    pub notice: Option<Notice>,
 }
 
 impl Settings {
@@ -30,8 +37,7 @@ impl Settings {
             open: false,
             fields: Fields::new(saved),
             seed: seed.to_string(),
-            status: String::new(),
-            icons_tab: IconsTab::new(),
+            notice: None,
         }
     }
 
@@ -64,12 +70,16 @@ impl Settings {
         )
     }
 
-    /// Persists the current fields and updates the status message.
+    /// Writes the current fields to settings.json. Only a failure is reported.
     pub fn save_settings(&mut self) {
-        self.status = match settings::save(&self.fields.settings()) {
-            Ok(path) => status::saved_to(&path),
-            Err(e) => status::error(e),
-        };
+        if let Err(e) = settings::save(&self.fields.settings()) {
+            self.notice = Some(Notice::error(status::SETTINGS_FAILED, e));
+        }
+    }
+
+    /// Short message for the first field that holds a refused value.
+    pub fn first_error(&self) -> Option<String> {
+        self.fields.first_error()
     }
 
     /// Keeps the theme flag in sync with the header switch.
@@ -97,17 +107,38 @@ impl Settings {
     }
 
     /// Draws the panel and returns what the user asked for, if anything.
-    pub fn draw(&mut self, ui: &mut egui::Ui) -> Option<SettingsAction> {
-        ui.add_space(8.0);
-        ui.heading(text::settings::WINDOW_TITLE);
-        ui.separator();
+    pub fn draw(&mut self, ui: &mut egui::Ui, pending: Pending) -> Option<SettingsAction> {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        Frame::NONE
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(text::WINDOW_TITLE);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if w::close(ui).clicked() {
+                            self.open = false;
+                        }
+                    });
+                });
+            });
+        w::rule(ui);
 
         let mut action = None;
+        if pending.count > 0 {
+            action = settings_tab::draw_pending(ui, pending);
+        }
+        let mut changed = false;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                action = settings_tab::draw(ui, &mut self.fields, &mut self.seed, &mut self.status);
+                let (asked, edited) =
+                    settings_tab::draw(ui, &mut self.fields, &mut self.seed, pending);
+                action = action.take().or(asked);
+                changed = edited;
             });
+        if changed {
+            self.save_settings();
+        }
         action
     }
 }

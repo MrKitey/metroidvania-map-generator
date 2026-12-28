@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Allowed sizes of each kind of room, as (width, height) in cells. None may be empty.
+#[derive(Clone, PartialEq)]
 pub struct Sizes {
     pub rooms: Vec<(u32, u32)>,
     pub boss: Vec<(u32, u32)>,
@@ -22,7 +23,7 @@ pub struct Sizes {
 }
 
 /// Special rooms and corridors of one biome.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Extras {
     /// Corridors of the biome. The first one links it to its parent biome, the others
     /// join it to a room of another biome. The first biome has no parent, so it only

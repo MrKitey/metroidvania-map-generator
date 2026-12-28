@@ -253,7 +253,8 @@ fn recent_is_capped_and_promotes_duplicates() {
     remember(&dir, Path::new("/tmp/p5.mmg"), "P5", "2026-03-21T20:57:00Z").unwrap();
     let entries = read_recent(&dir);
     assert_eq!(entries[0].path, PathBuf::from("/tmp/p5.mmg"));
-    assert_eq!(entries[0].label(), "P5 - 2026-03-21 20:57");
+    assert_eq!(entries[0].name, "P5");
+    assert_eq!(entries[0].date(), "2026-03-21 20:57");
     assert_eq!(
         entries
             .iter()
@@ -282,6 +283,7 @@ fn recent_reads_legacy_path_list() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, PathBuf::from("/tmp/old.mmg"));
     assert_eq!(entries[0].name, "old");
-    assert_eq!(entries[0].label(), "old");
+    assert_eq!(entries[0].name, "old");
+    assert_eq!(entries[0].date(), "");
     let _ = fs::remove_dir_all(&dir);
 }
